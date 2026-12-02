@@ -1,3 +1,6 @@
 /downloads
+/.venv
 
 *.sqlite*
+.env
+*__pycache__*

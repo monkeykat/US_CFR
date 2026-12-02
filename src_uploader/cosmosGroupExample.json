@@ -1,0 +1,91 @@
+{
+    "name": "drs:adfrawdMake",
+    "display_name": "Make",
+    "sub": [
+        {
+            "name": "drs:adfrawdModel",
+            "display_name": "Model",
+            "sub": []
+        }
+    ]
+}
+
+
+{
+    "drs:adfrawdMake": [
+        "The Boeing Company"
+    ],
+    "drs:adfrawdModel": [
+        "747-400 Series",
+        "747-8 Series"
+    ]
+}
+and
+{
+    "drs:adfrawdMake": [
+        "Gulfstream Aerospace LP"
+    ],
+    "drs:adfrawdModel": [
+        "Gulfstream 200",
+        "Galaxy"
+    ],
+}
+and
+{
+    "drs:adfrawdMake": [
+        "Gulfstream Aerospace LP"
+    ],
+    "drs:adfrawdModel": [
+        "Gulfstream 280",
+        "Gulfstream 650"
+    ],
+}
+then the output that goes into cosmos should look like this:
+{
+    "name": "drs:adfreadMake",
+    "display_name": "Make",
+    "values": [
+        {
+            "name": "The Boeing Company",
+            "sub" : {
+                "name": "drs:adfreadModel",
+                "display_name": "Model",
+                "values":[
+                    {
+                        "name": "747-400 Series",
+                        "sub": []
+                    },
+                    {
+                        "name": "747-8 Series",
+                        "sub": []
+                    }
+                ]
+            }
+        },
+        {
+            "name": "Gulfstream Aerospace LP",
+            "sub" : {
+                "name": "drs:adfreadModel",
+                "display_name": "Model",
+                "values":[
+                    {
+                        "name": "Gulfstream 200",
+                        "sub": []
+                    },
+                    {
+                        "name": "Gulfstream 280",
+                        "sub": []
+                    },
+                    {
+                        "name": "Gulfstream 650",
+                        "sub": []
+                    },
+                    {
+                        "name": "Galaxy",
+                        "sub": []
+                    }
+                ]
+            }
+        }
+    ]
+}

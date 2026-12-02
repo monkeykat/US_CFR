@@ -1,0 +1,747 @@
+{
+    "metadata_group": "FAA",
+    "metadata_general": [
+        {
+            "name:": "GENERAL",
+            "full_name": "General Filters",
+            "group": "General Filters",
+            "initial_on": true,
+            "include_vector_db": [
+                {
+                    "names": ["drs:status"],
+                    "display_name": "Status",
+                    "initial_on_true":[
+                        "Current"
+                    ],
+                    "initial_on_false":[
+                        "Historical"
+                    ],
+                    "sub": []
+                }
+            ]
+        }
+    ],
+    "metadata_specific": {
+        "display_name": "Document Types",
+        "include_vector_db" :[
+            {
+                "name:": "8900.1_EDITORIAL_CORRECTIONS",
+                "full_name": "Editorial Corrections",
+                "group": "Orders",
+                "initial_on": false
+            },
+            {
+                "name:": "8900.1_SUMMARY_OF_CHANGES",
+                "full_name": "Summary of Changes",
+                "group": "Orders",
+                "initial_on": false
+            },
+            {
+                "name:": "AB",
+                "full_name": "Air Commerce Regulations/Aeronautics Bulletins (AB)",
+                "group": "Air Commerce Regulations/Aeronautics Bulletins (AB)",
+                "initial_on": false
+            },
+            {
+                "name:": "AC",
+                "full_name": "Advisory Circulars (AC)",
+                "group": "Advisory Circulars (AC)",
+                "initial_on": false
+            },
+            {
+                "name:": "ACCEPTED_CONSENSUS_STANDARDS",
+                "full_name": "Accepted Consensus Standards/Notices of Availability",
+                "group": "Accepted Consensus Standards/Notices of Availability",
+                "initial_on": false
+            },
+            {
+                "name:": "ADFRAWD",
+                "full_name": "AD Final Rules",
+                "group": "Airworthiness Directives (AD)",
+                "initial_on": false,
+                "include_vector_db": [
+                    {
+                        "name": "drs:adfrawdSubject",
+                        "display_name": "Subject",
+                        "sub": []
+                    },
+                    {
+                        "name": "drs:adfrawdProductType",
+                        "display_name": "Product Type",
+                        "sub": [
+                            {
+                                "name": "drs:adfrawdProductSubType",
+                                "display_name": "Product SubType",
+                                "show_display_name": false,
+                                "sub": []
+                            }
+                        ]
+                    },
+                    {
+                        "name": "drs:adfrawdMake",
+                        "display_name": "Make",
+                        "sub": [
+                            {
+                                "name": "drs:adfrawdModel",
+                                "display_name": "Model",
+                                "show_display_name": false,
+                                "sub": []
+                            }
+                        ]
+                    }
+                ]
+            },
+            {
+                "name:": "ADFREAD",
+                "full_name": "Emergency ADs (EAD)",
+                "group": "Airworthiness Directives (AD)",
+                "initial_on": false,
+                "include_vector_db": [
+                    {
+                        "name": "drs:adfreadSubject",
+                        "display_name": "Subject",
+                        "sub": []
+                    },
+                    {
+                        "name": "drs:adfreadProductTypes",
+                        "display_name": "Product Type",
+                        "sub": [
+                            {
+                                "name": "drs:adfreadProductSubTypes",
+                                "display_name": "Product SubType",
+                                "show_display_name": false,
+                                "sub": []
+                            }
+                        ]
+                    },
+                    {
+                        "name": "drs:adfreadMake",
+                        "display_name": "Make",
+                        "sub": [
+                            {
+                                "name": "drs:adfreadModel",
+                                "display_name": "Model",
+                                "show_display_name": false,
+                                "sub": []
+                            }
+                        ]
+                    }
+                ]
+            },
+            {
+                "name:": "ADNPRM",
+                "full_name": "AD Notice of Proposed Rulemaking (AD NPRM)",
+                "group": "Airworthiness Directives (AD)",
+                "initial_on": false,
+                "include_vector_db": [
+                    {
+                        "name": "drs:adnprmProductType",
+                        "display_name": "Product Type",
+                        "sub": [
+                            {
+                                "name": "drs:adnprmProductSubtype",
+                                "display_name": "Product SubType",
+                                "show_display_name": false,
+                                "sub": []
+                            }
+                        ]
+                    },
+                    {
+                        "name": "drs:adnprmMake",
+                        "display_name": "Make",
+                        "sub": [
+                            {
+                                "name": "drs:adnprmModel",
+                                "display_name": "Model",
+                                "show_display_name": false,
+                                "sub": []
+                            }
+                        ]
+                    }
+                ]
+            },
+            {
+                "name:": "AFS_FFS_UPDATEPUB",
+                "full_name": "Future of Flight Standards (FFS) UpdatePub",
+                "group": "Future of Flight Standards (FFS) UpdatePub",
+                "initial_on": false
+            },
+            {
+                "name:": "AFS_FOCUS_TEAMS",
+                "full_name": "Focus Teams",
+                "group": "Focus Teams",
+                "initial_on": false
+            },
+            {
+                "name:": "AIR_POLICY",
+                "full_name": "AIR Policy Statements, Memos and Deviations",
+                "group": "AIR Policy Statements, Memos and Deviations",
+                "initial_on": false,
+                "include_vector_db": [
+                    {
+                        "name": "drs:airPolicyType",
+                        "display_name": "Policy Type",
+                        "sub": []
+                    }
+                ]
+            },
+            {
+                "name:": "AIRCRAFT_MASTER_SCHEDULE",
+                "full_name": "Aircraft Master Schedule",
+                "group": "Aircraft Master Schedule",
+                "initial_on": false
+            },
+            {
+                "name:": "AIRCRAFT_STANDARDIZED_CURRICULUM",
+                "full_name": "Aircraft-Specific Standardized Curriculum",
+                "group": "Aircraft-Specific Standardized Curriculum",
+                "initial_on": false
+            },
+            {
+                "name:": "ALERTS",
+                "full_name": "Aviation Maintenance Alerts Data",
+                "group": "Aviation Maintenance Alerts Data",
+                "initial_on": false
+            },
+            {
+                "name:": "AVP_POLICY",
+                "full_name": "AVP Policy Statements, Memos and Deviations",
+                "group": "AVP Policy Statements, Memos and Deviations",
+                "initial_on": false
+            },
+            {
+                "name:": "BULLETINS",
+                "full_name": "Handbook, Information and Policy Subsystem Bulletins",
+                "group": "Handbook, Information and Policy Subsystem Bulletins",
+                "initial_on": false,
+                "include_vector_db": [
+                    {
+                        "name": "fsims:areasOfInterest",
+                        "display_name": "Areas of Interest",
+                        "sub": []
+                    },
+                    {
+                        "name": "fsims:jobCategory",
+                        "display_name": "Job Category",
+                        "sub": []
+                    },
+                    {
+                        "name": "fsims:specialty",
+                        "display_name": "Specialty",
+                        "sub": []
+                    }
+                ]
+            },
+            {
+                "name:": "CAM",
+                "full_name": "Civil Aeronautics Manuals (CAM)",
+                "group": "Civil Aeronautics Manuals (CAM)",
+                "initial_on": false
+            },
+            {
+                "name:": "CANIC",
+                "full_name": "Continued Airworthiness Notification to the International Community (CANIC)",
+                "group": "Continued Airworthiness Notification to the International Community (CANIC)",
+                "initial_on": false
+            },
+            {
+                "name:": "CAR",
+                "full_name": "Civil Air Regulations (CARs)",
+                "group": "Civil Air Regulations (CARs)",
+                "initial_on": false
+            },
+            {
+                "name:": "CFRFRSFAR",
+                "full_name": "Final Rules",
+                "group": "Final Rules",
+                "initial_on": false
+            },
+            {
+                "name:": "CIVIL_PENALTY_APPEALS",
+                "full_name": "Civil Penalty Appeals",
+                "group": "Civil Penalty Appeals",
+                "initial_on": false,
+                "include_vector_db": [
+                    {
+                        "name": "faagov:cpaPrimarySubject",
+                        "display_name": "Primary Subject",
+                        "sub": []
+                    }
+                ]
+            },
+            {
+                "name:": "ELOS",
+                "full_name": "Equivalent Levels of Safety (ELOS)",
+                "group": "Equivalent Levels of Safety (ELOS)",
+                "initial_on": false,
+                "include_vector_db": [
+                    {
+                        "name": "drs:elosMake",
+                        "display_name": "Make",
+                        "sub": [
+                            {
+                                "name": "drs:elosModel",
+                                "display_name": "Model",
+                                "show_display_name": false,
+                                "sub": []
+                            }
+                        ]
+                    }
+                ]
+            },
+            {
+                "name:": "ENVIRONMENTAL_SUPPORTING_DOCUMENTS",
+                "full_name": "Environmental Supporting Documents",
+                "group": "Environmental Supporting Documents",
+                "initial_on": false
+            },
+            {
+                "name:": "EXEMPTIONS",
+                "full_name": "Exemptions",
+                "group": "Exemptions",
+                "initial_on": false,
+                "include_vector_db": [
+                    {
+                        "name": "drs:exemptionCompanyName",
+                        "display_name": "Company Name",
+                        "sub": []
+                    },
+                    {
+                        "name": "drs:exemptionDisposition",
+                        "display_name": "Disposition",
+                        "sub": []
+                    },
+                    {
+                        "name": "drs:exemptionRegulationDescription",
+                        "display_name": "Regulation Description",
+                        "sub": []
+                    }
+                ]
+            },
+            {
+                "name:": "FAR",
+                "full_name": "Title 14 CFR",
+                "group": "Title 14 CFR",
+                "initial_on": true,
+                "include_vector_db": [
+                    {
+                        "name": "drs:farSubjectGroup",
+                        "display_name": "Subject Group",
+                        "sub": []
+                    }
+                ]
+            },
+            {
+                "name:": "FOEB",
+                "full_name": "Flight Operations Evaluation Board (FOEB) Announcements",
+                "group": "Flight Operations Evaluation Board (FOEB) Announcements",
+                "initial_on": false
+            },
+            {
+                "name:": "FSB_REPORTS",
+                "full_name": "Flight Standardization Board Reports (FSBR)",
+                "group": "Flight Standardization Board Reports (FSBR)",
+                "initial_on": false
+            },
+            {
+                "name:": "INFO",
+                "full_name": "Information for Operators (InFO)",
+                "group": "Information for Operators (InFO)",
+                "initial_on": false
+            },
+            {
+                "name:": "LAUNCH_SITE_OPERATOR_LICENSES",
+                "full_name": "Sites",
+                "group": "Sites",
+                "initial_on": false
+            },
+            {
+                "name:": "LAUNCH_VEHICLE_OPERATOR_LICENSES",
+                "full_name": "Vehicles",
+                "group": "Vehicles",
+                "initial_on": false
+            },
+            {
+                "name:": "LEGAL_INTERPRETATIONS",
+                "full_name": "Legal Interpretations",
+                "group": "Legal Interpretations",
+                "initial_on": false
+            },
+            {
+                "name:": "MMEL",
+                "full_name": "Master Minimum Equipment Lists (MMEL)",
+                "group": "Master Minimum Equipment Lists",
+                "initial_on": false
+            },
+            {
+                "name:": "MMEL_POLICY_LETTERS",
+                "full_name": "Master Minimum Equipment List Policy Letters (MMEL PL)",
+                "group": "Master Minimum Equipment Lists",
+                "initial_on": false
+            },
+            {
+                "name:": "NORSEE",
+                "full_name": "14 CFR Part 21.8(d) / NORSEE Approvals",
+                "group": "14 CFR Part 21.8(d) / NORSEE Approvals",
+                "initial_on": false
+            },
+            {
+                "name:": "NOTICES",
+                "full_name": "Notices",
+                "group": "Notices",
+                "initial_on": false
+            },
+            {
+                "name:": "NPRM",
+                "full_name": "Notices of Proposed Rulemaking (NPRM)",
+                "group": "Notices of Proposed Rulemaking (NPRM)",
+                "initial_on": false
+            },
+            {
+                "name:": "OPSS_GUIDANCE",
+                "full_name": "Operations Safety System (OPSS) Documents",
+                "group": "Operations Safety System (OPSS) Documents",
+                "initial_on": false
+            },
+            {
+                "name:": "ORDER_8300.10",
+                "full_name": "Order 8300.10, Airworthiness Inspector’s Handbook",
+                "group": "Orders",
+                "initial_on": false
+            },
+            {
+                "name:": "ORDER_8400.10",
+                "full_name": "Order 8400.10, Air Transportation Operations Inspectors Handbook",
+                "group": "Orders",
+                "initial_on": false
+            },
+            {
+                "name:": "ORDER_8700.1",
+                "full_name": "Order 8700.1, General Aviation Safety Inspectors Handbook",
+                "group": "Orders",
+                "initial_on": false
+            },
+            {
+                "name:": "ORDER_8740.1",
+                "full_name": "Order 8740.1, FAA Safety Team Program Manager’s Handbook",
+                "group": "Orders",
+                "initial_on": false
+            },
+            {
+                "name:": "ORDER_8900.1",
+                "full_name": "8900.1, Contents",
+                "group": "Orders",
+                "initial_on": false,
+                "include_vector_db": [
+                    {
+                        "name": "fsims:volume",
+                        "display_name": "Volume",
+                        "sub": [
+                            {
+                                "name": "fsims:chapter",
+                                "display_name": "Chapter",
+                                "sub": [
+                                    {
+                                        "name": "fsims:section",
+                                        "display_name": "Section",
+                                        "sub": []
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            },
+            {
+                "name:": "ORDERS",
+                "full_name": "Orders",
+                "group": "Orders",
+                "initial_on": false
+            },
+            {
+                "name:": "OSR",
+                "full_name": "Operational Suitability Reports (OSR)",
+                "group": "Operational Suitability Reports (OSR)",
+                "initial_on": false
+            },
+            {
+                "name:": "OSWG",
+                "full_name": "Operations Specification Working Group (OSWG)",
+                "group": "Operations Specification Working Group (OSWG)",
+                "initial_on": false
+            },
+            {
+                "name:": "OTHER_AWARDS_INFORMATION_GUIDES",
+                "full_name": "Awards Information Guides (AIG)",
+                "group": "Other",
+                "initial_on": false
+            },
+            {
+                "name:": "OTHER_EFB_CHECKLISTS",
+                "full_name": "Electronic Flight Bag (EFB) Checklist",
+                "group": "Other",
+                "initial_on": false
+            },
+            {
+                "name:": "OTHER_EFB_RESEARCH_REPORTS",
+                "full_name": "Electronic Flight Bag (EFB) Research Reports",
+                "group": "Other",
+                "initial_on": false
+            },
+            {
+                "name:": "OTHER_FAA_90_DAY_SAFETY_REVIEW",
+                "full_name": "FAA 90-Day Safety Review",
+                "group": "Other",
+                "initial_on": false
+            },
+            {
+                "name:": "OTHER_INFORMATION_GUIDES",
+                "full_name": "Information Guides",
+                "group": "Other",
+                "initial_on": false
+            },
+            {
+                "name:": "OTHER_INTERNATIONAL_PUBLICATIONS",
+                "full_name": "International Agreements",
+                "group": "Other",
+                "initial_on": false
+            },
+            {
+                "name:": "OTHER_JOB_AIDS",
+                "full_name": "Job Aids",
+                "group": "Job Aids",
+                "initial_on": false
+            },
+            {
+                "name:": "OTHER_PS_FEDERAL_AVIATION_ACTS",
+                "full_name": "PS Federal Aviation Acts Data",
+                "group": "Other",
+                "initial_on": false
+            },
+            {
+                "name:": "OTHER_RCCB",
+                "full_name": "Regulatory Consistency Communication Board (RCCB) Determinations",
+                "group": "Other",
+                "initial_on": false
+            },
+            {
+                "name:": "PART_129_OPSPEC_JA",
+                "full_name": "Part 129 Operations Specification (OpSpec) Job Aids",
+                "group": "Job Aids",
+                "initial_on": false
+            },
+            {
+                "name:": "PERMITS",
+                "full_name": "Experimental Permits",
+                "group": "Experimental Permits",
+                "initial_on": false
+            },
+            {
+                "name:": "PILOT_QUALIFICATION_CURRICULUM",
+                "full_name": "Instructor/Check Pilot Qualification Curriculum",
+                "group": "Instructor/Check Pilot Qualification Curriculum",
+                "initial_on": false
+            },
+            {
+                "name:": "POLICY",
+                "full_name": "AVS Policy Statements, Memos and Deviations",
+                "group": "AVS Policy Statements, Memos and Deviations",
+                "initial_on": false
+            },
+            {
+                "name:": "SAFETY_ELEMENT_APPROVALS",
+                "full_name": "Safety Element Approvals",
+                "group": "Safety Element Approvals",
+                "initial_on": false
+            },
+            {
+                "name:": "SAFO",
+                "full_name": "Safety Alerts for Operators (SAFO)",
+                "group": "Safety Alerts for Operators (SAFO)",
+                "initial_on": false
+            },
+            {
+                "name:": "SAIB",
+                "full_name": "Special Airworthiness Information Bulletins (SAIB)",
+                "group": "Special Airworthiness Information Bulletins (SAIB)",
+                "initial_on": false
+            },
+            {
+                "name:": "SAS_AXH_DCT",
+                "full_name": "SAS AXH Data Collection Tool (DCT)",
+                "group": "Data Collection Tools",
+                "initial_on": false
+            },
+            {
+                "name:": "SAS_DCT",
+                "full_name": "SAS FS Data Collection Tool (DCT)",
+                "group": "Data Collection Tools",
+                "initial_on": false
+            },
+            {
+                "name:": "SCFINAL",
+                "full_name": "Special Conditions (Final)",
+                "group": "Special Conditions",
+                "initial_on": false,
+                "include_vector_db": [
+                    {
+                        "name": "drs:scfinalAction",
+                        "display_name": "Action",
+                        "sub": []
+                    },
+                    {
+                        "name": "drs:scfinalProductType",
+                        "display_name": "Product Type",
+                        "sub": [
+                            {
+                                "name": "drs:scfinalProductSubType",
+                                "display_name": "Product SubType",
+                                "show_display_name": false,
+                                "sub": []
+                            }
+                        ]
+                    },
+                    {
+                        "name": "drs:scfinalMake",
+                        "display_name": "Make",
+                        "sub": [
+                            {
+                                "name": "drs:scfinalModel",
+                                "display_name": "Model",
+                                "show_display_name": false,
+                                "sub": []
+                            }
+                        ]
+                    }
+                ]
+            },
+            {
+                "name:": "SCPROPOSED",
+                "full_name": "Special Conditions (Proposed)",
+                "group": "Special Conditions",
+                "initial_on": false
+            },
+            {
+                "name:": "SFAR",
+                "full_name": "Special Federal Aviation Regulations (SFAR)",
+                "group": "Special Federal Aviation Regulations (SFAR)",
+                "initial_on": false
+            },
+            {
+                "name:": "STC",
+                "full_name": "Supplemental Type Certificates (STC)",
+                "group": "Supplemental Type Certificates (STC)",
+                "initial_on": false,
+                "include_vector_db": [
+                    {
+                        "name": "drs:stcStatus",
+                        "display_name": "Status",
+                        "sub": []
+                    },
+                    {
+                        "name": "drs:stcHolder",
+                        "display_name": "Holder",
+                        "sub": []
+                    },
+                    {
+                        "name": "drs:stcProductType",
+                        "display_name": "Product Type",
+                        "sub": [
+                            {
+                                "name": "drs:stcProductSubType",
+                                "display_name": "Product SubType",
+                                "show_display_name": false,
+                                "sub": []
+                            }
+                        ]
+                    },
+                    {
+                        "name": "drs:stcTCNumbers",
+                        "display_name": "Type Certificates",
+                        "sub": []
+                    },
+                    {
+                        "name": "drs:stcMake",
+                        "display_name": "Make",
+                        "sub": [
+                            {
+                                "name": "drs:stcModel",
+                                "display_name": "Model",
+                                "show_display_name": false,
+                                "sub": []
+                            }
+                        ]
+                    }
+                ]
+            },
+            {
+                "name:": "STCRELIEFAPPLETTER",
+                "full_name": "STC Relief Approval Letters",
+                "group": "STC Relief Approval Letters",
+                "initial_on": false
+            },
+            {
+                "name:": "TCDSMODEL",
+                "full_name": "Type Certificate Data Sheets (TCDS)",
+                "group": "Type Certificate Data Sheets (TCDS)",
+                "initial_on": false,
+                "include_vector_db": [
+                    {
+                        "name": "drs:tcdsmodelProductType",
+                        "display_name": "Product Type",
+                        "sub": [
+                            {
+                                "name": "drs:tcdsmodelProductSubType",
+                                "display_name": "Product SubType",
+                                "show_display_name": false,
+                                "sub": []
+                            }
+                        ]
+                    },
+                    {
+                        "name": "drs:tcdsmodelModel",
+                        "display_name": "Model",
+                        "sub": []
+                    }
+                ]
+            },
+            {
+                "name:": "TSO",
+                "full_name": "Technical Standard Orders (TSO)",
+                "group": "Technical Standard Orders",
+                "initial_on": false,
+                "include_vector_db": [
+                    {
+                        "name": "drs:tsoStatus",
+                        "display_name": "Status",
+                        "sub": []
+                    }
+                ]
+            },
+            {
+                "name:": "TSOI",
+                "full_name": "Technical Standard Order Authorizations (TSOA) and Letters of Design Approval (LODA)",
+                "group": "Technical Standard Orders",
+                "initial_on": false,
+                "include_vector_db": [
+                    {
+                        "name": "drs:tsoiTSOHolder",
+                        "display_name": "TSO Holder",
+                        "sub": []
+                    },
+                    {
+                        "name": "drs:tsoiPartName",
+                        "display_name": "Part Name",
+                        "sub": []
+                    }
+                ]
+            },
+            {
+                "name:": "UNAPPROVED_PARTS_NOTIFICATIONS",
+                "full_name": "Unapproved Parts Notifications (UPN)",
+                "group": "Unapproved Parts Notifications (UPN)",
+                "initial_on": false
+            }
+        ]
+    }
+}

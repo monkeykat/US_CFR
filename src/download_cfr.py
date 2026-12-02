@@ -1,4 +1,4 @@
-"""Download current eCFR title XML and structure JSON into the data folder."""
+"""Download current eCFR source files and incrementally update SQLite."""
 
 import argparse
 import gzip
@@ -10,7 +10,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from ecfr_database import build_database
+from ecfr_database import (
+    build_database,
+    prepare_incremental_support,
+    update_database_incrementally,
+)
 
 
 API_BASE_URL = "https://www.ecfr.gov/api/versioner/v1"
@@ -140,7 +144,7 @@ def download_title_versions(number, output_dir):
 def main():
     project_downloads_dir = Path(__file__).resolve().parents[1] / "downloads"
     parser = argparse.ArgumentParser(
-        description="Download current eCFR title files and build the SQLite database."
+        description="Download current eCFR files and incrementally update SQLite."
     )
     parser.add_argument(
         "--output-dir",
@@ -156,7 +160,7 @@ def main():
     parser.add_argument(
         "--build-database-only",
         action="store_true",
-        help="rebuild the database from existing downloads without downloading titles",
+        help="apply local downloaded files to the database without downloading titles",
     )
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -174,8 +178,11 @@ def main():
         snapshot_date = titles_payload["meta"]["date"]
         titles = titles_payload["titles"]
         available_titles = [title for title in titles if not title.get("reserved")]
+        if database_path.is_file():
+            # Seed file hashes before downloads overwrite the previous XML snapshot.
+            prepare_incremental_support(database_path, args.output_dir)
         if args.build_database_only:
-            print(f"Rebuilding database from existing downloads (snapshot {snapshot_date})")
+            print(f"Updating database from existing downloads (snapshot {snapshot_date})")
         else:
             print(f"Downloading {len(available_titles)} titles (eCFR snapshot {snapshot_date})")
             for title in available_titles:
@@ -191,14 +198,23 @@ def main():
                 print(f"Saved {structure_path}")
                 print(f"Saved {versions_path}")
 
-        created_database = build_database(
-            args.output_dir,
-            database_path,
-            snapshot_date,
-            titles_payload,
-            agencies_payload,
-        )
-        print(f"Created SQLite database {created_database}")
+        if database_path.is_file():
+            created_database = update_database_incrementally(
+                args.output_dir,
+                database_path,
+                snapshot_date,
+                titles_payload,
+                agencies_payload,
+            )
+        else:
+            created_database = build_database(
+                args.output_dir,
+                database_path,
+                snapshot_date,
+                titles_payload,
+                agencies_payload,
+            )
+        print(f"Updated SQLite database {created_database}")
     except (
         OSError,
         urllib.error.URLError,

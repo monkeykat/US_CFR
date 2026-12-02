@@ -1,0 +1,57 @@
+{
+  "uuid": "6907fb3d-2a47-4eb5-b466-036af66c8e79",
+  "chunk_number": 2,
+  "start_page": 68877,
+  "end_page": 68877,
+  "text": "al at the FAA, Airworthiness Products Section, Operational Safety Branch, 2200 South 216th St., Des Moines, WA. For information on the availability of this material at the FAA, call 206-231-3195. It is also available atregulations.gov\n                         under Docket No. FAA-2026-1322.\n\nFOR FURTHER INFORMATION CONTACT:\n\nTak Kobayashi, Aviation Safety Engineer, FAA, 2200 South 216th St., Des Moines, WA 98198; phone: 206-231-3553; email:\n                        takahisa.kobayashi@faa.gov.\n\nSUPPLEMENTARY INFORMATION:\n\nBackground\n\nThe FAA issued a notice of proposed rulemaking (NPRM) to amend 14 CFR part 39 by adding an AD that would apply to certain The Boeing Company Model 787-8, 787-9, and 787-10 airplanes. The NPRM was published in the\n                    Federal Register\n                     on February 24, 2026 (91 FR 8791). The NPRM was prompted by a report that, during production, certain sealant installations within the center wing fuel tank did not receive required visual and adhesion inspections. In the NPRM, the FAA proposed to require a detailed inspection of certain sealant installations in the left, right, and center wing side-of-body areas, an adhesion test of the sealant, and applicable on-condition actions. The FAA is issuing this AD to address the potential for sealant defects.\n\nDiscussion of Final Airworthiness Directive\n\nComments\n\nThe FAA received comments from the Air Line Pilots Association, International (ALPA), United Airlines, and an individual, who supported the NPRM without change.\n\nThe FAA received additional comments from American Airlines (American), Boeing, and the Foundation for Aviation Safety. The following presents the comments received on the NPRM and the FAA's response to each comment.\n\nRequest To Allow Alternative Repair Instructions\n\nBoeing and American requested that the FAA add an exception to paragraph (h) of the proposed AD that would allow certain repairs to be accomplished using other Boeing service information. Specifi",
+  "specific_filters": [
+    {
+      "display_name": "Subject",
+      "values": [
+        "Wing"
+      ]
+    },
+    {
+      "display_name": "Product Type",
+      "values": [
+        "Aircraft"
+      ],
+      "sub": [
+        {
+          "display_name": "Product SubType",
+          "values": [
+            "Large Airplane"
+          ]
+        }
+      ]
+    },
+    {
+      "display_name": "Make",
+      "values": [
+        "The Boeing Company"
+      ],
+      "sub": [
+        {
+          "display_name": "Model",
+          "values": [
+            "787-8",
+            "787-9",
+            "787-10"
+          ]
+        }
+      ]
+    }
+  ],
+  "document_type": "ADFRAWD",
+  "metadata_group": "FAA",
+  "metadata_general": [
+    {
+      "display_name": "Status",
+      "values": [
+        {
+          "name": "Current"
+        }
+      ]
+    }
+  ]
+}

@@ -1,10 +1,12 @@
 """Build a searchable SQLite copy of the downloaded eCFR corpus."""
 
 import heapq
+import hashlib
 import itertools
 import json
 import re
 import sqlite3
+import tempfile
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from html.entities import html5 as HTML_ENTITIES
@@ -19,6 +21,10 @@ CREATE TABLE metadata (
 CREATE TABLE api_payloads (
     endpoint TEXT PRIMARY KEY,
     payload_json TEXT NOT NULL
+);
+CREATE TABLE source_hashes (
+    source_key TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL
 );
 CREATE TABLE titles (
     number INTEGER PRIMARY KEY,
@@ -481,7 +487,6 @@ def _extract_xml_hierarchy(connection, title_number, snapshot_date, xml_path, do
     path_child_counts = []
     xml_node_stack = []
     source_order = 0
-    location_order = 0
     fields_for_xml_type = {
         "TITLE": "title",
         "SUBTITLE": "subtitle",
@@ -580,6 +585,7 @@ def _extract_xml_hierarchy(connection, title_number, snapshot_date, xml_path, do
                         identifier = identifier or ""
                         key = (node_type, _normalise(identifier))
                         text = _flatten_xml_text(element)
+                        location_order = 0
                         if document_id is None:
                             cursor.execute(
                                 """INSERT INTO documents
@@ -761,14 +767,16 @@ def _assign_document_keys(connection):
         )
 
 
-def _iter_document_states(connection, has_document_key):
+def _iter_document_states(connection, has_document_key, title_number=None):
     """Yield (stable key, comparable state) in key order without loading all text."""
+    where = " WHERE title_number = ?" if title_number is not None else ""
+    parameters = (title_number,) if title_number is not None else ()
     if has_document_key:
         query = (
             f"SELECT document_key, {DOCUMENT_STATE_COLUMNS} FROM documents "
-            "ORDER BY document_key"
+            f"{where} ORDER BY document_key"
         )
-        for row in connection.execute(query):
+        for row in connection.execute(query, parameters):
             key = row[0]
             state_values = row[1:]
             yield key, _state_from_row(state_values)
@@ -782,10 +790,10 @@ def _iter_document_states(connection, has_document_key):
         "AS identity, ROW_NUMBER() OVER ("
         "PARTITION BY document_identity(title_number, type, identifier, path_json) "
         "ORDER BY id) - 1 AS occurrence, "
-        f"{DOCUMENT_STATE_COLUMNS} FROM documents"
+        f"{DOCUMENT_STATE_COLUMNS} FROM documents{where}"
         ") ORDER BY 1"
     )
-    for row in connection.execute(query):
+    for row in connection.execute(query, parameters):
         yield row[0], _state_from_row(row[1:])
 
 
@@ -949,14 +957,103 @@ def _populate_sync_changes(connection, previous_database, snapshot_date):
             old_connection.close()
 
 
-def _link_document_agencies(connection, references_by_title):
+def _populate_sync_changes_for_title(connection, staged_connection, title_number,
+                                     snapshot_date):
+    """Refresh only one title's pending document changes."""
+    metadata = dict(connection.execute("SELECT key, value FROM metadata"))
+    previous_snapshot_date = metadata.get("snapshot_date")
+    pending = {
+        row[0]: {"old_state_json": row[1], "from_snapshot_date": row[2]}
+        for row in connection.execute(
+            "SELECT document_key, old_state_json, from_snapshot_date "
+            "FROM sync_changes WHERE title_number = ? AND upload_status = 'pending'",
+            (title_number,),
+        )
+    }
+    old_states = _iter_document_states(connection, True, title_number)
+    new_states = (
+        _iter_document_states(staged_connection, True, title_number)
+        if staged_connection is not None
+        else iter(())
+    )
+    old_item = next(old_states, None)
+    new_item = next(new_states, None)
+    streams = heapq.merge(
+        itertools.chain(
+            () if old_item is None else ((old_item[0], "old", old_item[1]),),
+            ((key, "old", state) for key, state in old_states),
+        ),
+        itertools.chain(
+            () if new_item is None else ((new_item[0], "new", new_item[1]),),
+            ((key, "new", state) for key, state in new_states),
+        ),
+        ((key, "pending", details) for key, details in sorted(pending.items())),
+        key=lambda item: item[0],
+    )
+
+    connection.execute("DELETE FROM sync_changes WHERE title_number = ?", (title_number,))
+    for key, grouped in itertools.groupby(streams, key=lambda item: item[0]):
+        old_state = None
+        new_state = None
+        pending_details = None
+        for _, source, state in grouped:
+            if source == "old":
+                old_state = state
+            elif source == "new":
+                new_state = state
+            else:
+                pending_details = state
+
+        if pending_details is not None:
+            baseline_json = pending_details["old_state_json"]
+            baseline_state = json.loads(baseline_json) if baseline_json else None
+            from_date = pending_details["from_snapshot_date"]
+        else:
+            baseline_state = old_state
+            baseline_json = _state_json(baseline_state)
+            from_date = previous_snapshot_date
+
+        if baseline_state == new_state:
+            continue
+        if baseline_state is None:
+            change_tag = "NEW"
+        elif new_state is None:
+            change_tag = "REMOVE"
+        else:
+            change_tag = "CHANGED"
+
+        representative = new_state or baseline_state
+        connection.execute(
+            """INSERT INTO sync_changes
+               (document_key, change_tag, title_number, document_type,
+                identifier, path_json, old_state_json, from_snapshot_date,
+                to_snapshot_date, upload_status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')""",
+            (
+                key,
+                change_tag,
+                representative["title_number"],
+                representative["type"],
+                representative["identifier"],
+                json.dumps(representative["path"], ensure_ascii=False),
+                baseline_json,
+                from_date,
+                snapshot_date,
+            ),
+        )
+
+
+def _link_document_agencies(connection, references_by_title, title_number=None):
     cursor = connection.cursor()
     fields = ("subtitle", "chapter", "subchapter", "part", "subpart", "section")
-    for document_id, title_number, path_json in connection.execute(
-        "SELECT id, title_number, path_json FROM documents"
-    ):
+    query = "SELECT id, title_number, path_json FROM documents"
+    parameters = ()
+    if title_number is not None:
+        query += " WHERE title_number = ?"
+        parameters = (title_number,)
+    for document_id, document_title, path_json in connection.execute(query, parameters):
         path = json.loads(path_json)
-        for reference_id, slug, reference in references_by_title.get(title_number, []):
+        for reference_id, slug, reference in references_by_title.get(document_title, []):
             if all(
                 not reference.get(field)
                 or _normalise(reference[field]) == _normalise(path.get(field))
@@ -1050,6 +1147,7 @@ def build_database(downloads_dir, database_path, snapshot_date, titles_payload, 
                 "content='documents', content_rowid='id')"
             )
         except sqlite3.OperationalError:
+            fts5_available = False
             connection.execute(
                 "CREATE TABLE documents_fts (rowid INTEGER PRIMARY KEY, label TEXT, body TEXT)"
             )
@@ -1058,11 +1156,18 @@ def build_database(downloads_dir, database_path, snapshot_date, titles_payload, 
             )
             connection.execute("INSERT INTO metadata VALUES ('fts5_available', 'false')")
         else:
+            fts5_available = True
             connection.execute("INSERT INTO documents_fts(documents_fts) VALUES ('rebuild')")
             connection.execute("INSERT INTO metadata VALUES ('fts5_available', 'true')")
 
+        _install_document_fts_triggers(connection, fts5_available)
         _assign_document_keys(connection)
         _populate_sync_changes(connection, database_path, snapshot_date)
+        _store_title_source_hashes(
+            connection,
+            downloads_dir,
+            [int(title["number"]) for title in title_metadata if not title.get("reserved")],
+        )
 
         connection.commit()
     except Exception:
@@ -1073,4 +1178,628 @@ def build_database(downloads_dir, database_path, snapshot_date, titles_payload, 
         connection.close()
         temporary_path.replace(database_path)
 
+    return database_path
+
+
+def _hash_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _hash_payload(payload):
+    serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(serialized).hexdigest()
+
+
+def _title_file_paths(downloads_dir, title_number):
+    downloads_dir = Path(downloads_dir)
+    return {
+        f"title-{title_number}.xml": downloads_dir / f"title-{title_number}.xml",
+        f"title-{title_number}-structure.json":
+            downloads_dir / f"title-{title_number}-structure.json",
+        f"title-{title_number}-versions.json":
+            downloads_dir / f"title-{title_number}-versions.json",
+    }
+
+
+def _title_file_hashes(downloads_dir, title_number):
+    return {
+        source_key: _hash_file(path)
+        for source_key, path in _title_file_paths(downloads_dir, title_number).items()
+    }
+
+
+def _store_title_source_hashes(connection, downloads_dir, title_numbers):
+    for title_number in title_numbers:
+        for source_key, digest in _title_file_hashes(downloads_dir, title_number).items():
+            connection.execute(
+                "INSERT OR REPLACE INTO source_hashes (source_key, sha256) VALUES (?, ?)",
+                (source_key, digest),
+            )
+
+
+def _install_document_fts_triggers(connection, fts5_available):
+    if fts5_available:
+        statements = (
+            "CREATE TRIGGER IF NOT EXISTS documents_ai AFTER INSERT ON documents BEGIN "
+            "INSERT INTO documents_fts(rowid, label, body) VALUES (new.id, new.label, new.body); END;",
+            "CREATE TRIGGER IF NOT EXISTS documents_ad AFTER DELETE ON documents BEGIN "
+            "INSERT INTO documents_fts(documents_fts, rowid, label, body) "
+            "VALUES ('delete', old.id, old.label, old.body); END;",
+            "CREATE TRIGGER IF NOT EXISTS documents_au AFTER UPDATE ON documents BEGIN "
+            "INSERT INTO documents_fts(documents_fts, rowid, label, body) "
+            "VALUES ('delete', old.id, old.label, old.body); "
+            "INSERT INTO documents_fts(rowid, label, body) VALUES (new.id, new.label, new.body); END;",
+        )
+    else:
+        statements = (
+            "CREATE TRIGGER IF NOT EXISTS documents_ai AFTER INSERT ON documents BEGIN "
+            "INSERT INTO documents_fts(rowid, label, body) VALUES (new.id, new.label, new.body); END;",
+            "CREATE TRIGGER IF NOT EXISTS documents_ad AFTER DELETE ON documents BEGIN "
+            "DELETE FROM documents_fts WHERE rowid = old.id; END;",
+            "CREATE TRIGGER IF NOT EXISTS documents_au AFTER UPDATE ON documents BEGIN "
+            "DELETE FROM documents_fts WHERE rowid = old.id; "
+            "INSERT INTO documents_fts(rowid, label, body) VALUES (new.id, new.label, new.body); END;",
+        )
+    for statement in statements:
+        connection.execute(statement)
+
+
+def prepare_incremental_support(database_path, downloads_dir):
+    """Install incremental update support and seed hashes before replacing downloads."""
+    database_path = Path(database_path)
+    if not database_path.is_file():
+        return
+    connection = sqlite3.connect(database_path)
+    try:
+        _register_document_identity(connection)
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS source_hashes "
+            "(source_key TEXT PRIMARY KEY, sha256 TEXT NOT NULL)"
+        )
+        metadata = dict(connection.execute("SELECT key, value FROM metadata"))
+        _install_document_fts_triggers(
+            connection, metadata.get("fts5_available") == "true"
+        )
+
+        title_numbers = [
+            row[0] for row in connection.execute(
+                "SELECT number FROM titles WHERE reserved = 0"
+            )
+        ]
+        existing_keys = {
+            row[0] for row in connection.execute("SELECT source_key FROM source_hashes")
+        }
+        for title_number in title_numbers:
+            for source_key, path in _title_file_paths(downloads_dir, title_number).items():
+                if source_key not in existing_keys and path.is_file():
+                    connection.execute(
+                        "INSERT OR IGNORE INTO source_hashes VALUES (?, ?)",
+                        (source_key, _hash_file(path)),
+                    )
+
+        agency_key = "admin/agencies.json"
+        if agency_key not in existing_keys:
+            payload_row = connection.execute(
+                "SELECT payload_json FROM api_payloads WHERE endpoint = ?", (agency_key,)
+            ).fetchone()
+            if payload_row:
+                connection.execute(
+                    "INSERT OR IGNORE INTO source_hashes VALUES (?, ?)",
+                    (agency_key, _hash_payload(json.loads(payload_row[0]))),
+                )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _upsert_title(connection, title):
+    connection.execute(
+        """INSERT INTO titles
+           (number, name, latest_amended_on, latest_issue_date,
+            up_to_date_as_of, reserved, raw_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(number) DO UPDATE SET
+             name = excluded.name,
+             latest_amended_on = excluded.latest_amended_on,
+             latest_issue_date = excluded.latest_issue_date,
+             up_to_date_as_of = excluded.up_to_date_as_of,
+             reserved = excluded.reserved,
+             raw_json = excluded.raw_json
+           WHERE titles.name IS NOT excluded.name
+              OR titles.latest_amended_on IS NOT excluded.latest_amended_on
+              OR titles.latest_issue_date IS NOT excluded.latest_issue_date
+              OR titles.up_to_date_as_of IS NOT excluded.up_to_date_as_of
+              OR titles.reserved IS NOT excluded.reserved
+              OR titles.raw_json IS NOT excluded.raw_json""",
+        (
+            title["number"],
+            title.get("name"),
+            title.get("latest_amended_on"),
+            title.get("latest_issue_date"),
+            title.get("up_to_date_as_of"),
+            int(bool(title.get("reserved"))),
+            json.dumps(title, ensure_ascii=False),
+        ),
+    )
+
+
+def _build_title_stage(stage_path, downloads_dir, title, snapshot_date,
+                      agencies_payload):
+    """Parse one downloaded title into a temporary SQLite staging database."""
+    title_number = int(title["number"])
+    connection = sqlite3.connect(stage_path)
+    try:
+        _register_document_identity(connection)
+        connection.executescript(SCHEMA)
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute(
+            "INSERT INTO metadata VALUES ('snapshot_date', ?)", (snapshot_date,)
+        )
+        _upsert_title(connection, title)
+        references_by_title = _insert_agencies(connection, agencies_payload)
+
+        structure_path = Path(downloads_dir) / f"title-{title_number}-structure.json"
+        versions_path = Path(downloads_dir) / f"title-{title_number}-versions.json"
+        xml_path = Path(downloads_dir) / f"title-{title_number}.xml"
+        if not structure_path.is_file() or not versions_path.is_file() or not xml_path.is_file():
+            raise ValueError(
+                f"Missing title data for Title {title_number}; run the downloader first."
+            )
+
+        structure_payload = json.loads(structure_path.read_text(encoding="utf-8"))
+        connection.execute(
+            "INSERT INTO api_payloads VALUES (?, ?)",
+            (
+                f"versioner/structure/title-{title_number}.json",
+                json.dumps(structure_payload, ensure_ascii=False),
+            ),
+        )
+        document_ids = _insert_structure(
+            connection, title_number, snapshot_date, structure_payload
+        )
+        _extract_xml_hierarchy(
+            connection, title_number, snapshot_date, xml_path, document_ids
+        )
+
+        versions_payload = json.loads(versions_path.read_text(encoding="utf-8"))
+        connection.execute(
+            "INSERT INTO api_payloads VALUES (?, ?)",
+            (
+                f"versioner/versions/title-{title_number}.json",
+                json.dumps(versions_payload, ensure_ascii=False),
+            ),
+        )
+        _insert_versions(connection, title_number, versions_payload, snapshot_date)
+        _link_document_agencies(connection, references_by_title, title_number)
+        _assign_document_keys(connection)
+        connection.commit()
+    except Exception:
+        connection.close()
+        Path(stage_path).unlink(missing_ok=True)
+        raise
+    else:
+        connection.close()
+
+
+def _delete_title_rows(connection, title_number):
+    connection.execute(
+        "DELETE FROM document_agencies WHERE document_id IN "
+        "(SELECT id FROM documents WHERE title_number = ?)",
+        (title_number,),
+    )
+    connection.execute(
+        "DELETE FROM xml_text_locations WHERE title_number = ?", (title_number,)
+    )
+    connection.execute("DELETE FROM xml_nodes WHERE title_number = ?", (title_number,))
+    connection.execute("DELETE FROM documents WHERE title_number = ?", (title_number,))
+    connection.execute(
+        "DELETE FROM content_versions WHERE title_number = ?", (title_number,)
+    )
+
+
+def _copy_staged_title(connection, staged_connection, title_number, snapshot_date):
+    title = staged_connection.execute(
+        "SELECT number, name, latest_amended_on, latest_issue_date, "
+        "up_to_date_as_of, reserved, raw_json FROM titles WHERE number = ?",
+        (title_number,),
+    ).fetchone()
+    if title is None:
+        raise ValueError(f"Staging database has no metadata for Title {title_number}.")
+    _upsert_title(
+        connection,
+        {
+            "number": title[0],
+            "name": title[1],
+            "latest_amended_on": title[2],
+            "latest_issue_date": title[3],
+            "up_to_date_as_of": title[4],
+            "reserved": bool(title[5]),
+            **json.loads(title[6]),
+        },
+    )
+
+    document_columns = [
+        row[1] for row in connection.execute("PRAGMA table_info(documents)")
+        if row[1] != "id"
+    ]
+    state_columns = [column.strip() for column in DOCUMENT_STATE_COLUMNS.split(",")]
+    document_column_indexes = {
+        column: index for index, column in enumerate(document_columns)
+    }
+    parent_index = document_columns.index("parent_id")
+    placeholders = ", ".join("?" for _ in document_columns)
+    column_sql = ", ".join(document_columns)
+    update_sql = ", ".join(f"{column} = ?" for column in document_columns)
+    stage_keys = {
+        row[0] for row in staged_connection.execute(
+            "SELECT document_key FROM documents WHERE title_number = ?", (title_number,)
+        )
+    }
+    stage_document_ids = {}
+    document_ids = {}
+    changed_document_ids = set()
+
+    # XML hierarchy paths can shift when a section is inserted. Refresh the
+    # compact hierarchy rows for this title while retaining unchanged documents.
+    connection.execute("DELETE FROM xml_nodes WHERE title_number = ?", (title_number,))
+
+    for row in staged_connection.execute("SELECT * FROM documents ORDER BY id"):
+        stage_id = row[0]
+        stage_document_ids[stage_id] = row[1]
+        values = list(row[1:])
+        stage_parent_id = values[parent_index]
+        parent_key = stage_document_ids.get(stage_parent_id)
+        parent_id = None
+        if stage_parent_id is not None:
+            if parent_key is None:
+                raise ValueError("A staged document appeared before its parent.")
+            parent_row = connection.execute(
+                "SELECT id FROM documents WHERE document_key = ?", (parent_key,)
+            ).fetchone()
+            if parent_row is None:
+                raise ValueError(f"Missing parent document {parent_key!r} in Title {title_number}.")
+            parent_id = parent_row[0]
+        values[parent_index] = parent_id
+        state_values = [
+            values[document_column_indexes[column]] for column in state_columns
+        ]
+        new_state = _state_from_row(state_values)
+        current_row = connection.execute(
+            "SELECT d.id, d.parent_id, p.document_key, "
+            + ", ".join(f"d.{column.strip()}" for column in DOCUMENT_STATE_COLUMNS.split(","))
+            + " FROM documents AS d LEFT JOIN documents AS p ON p.id = d.parent_id "
+            + " WHERE d.document_key = ?",
+            (row[1],),
+        ).fetchone()
+        if current_row is None:
+            connection.execute(
+                f"INSERT INTO documents ({column_sql}) VALUES ({placeholders})", values
+            )
+            document_id = connection.execute(
+                "SELECT last_insert_rowid()"
+            ).fetchone()[0]
+            changed_document_ids.add(document_id)
+        else:
+            document_id = current_row[0]
+            old_state = _state_from_row(current_row[3:])
+            if old_state != new_state or current_row[2] != parent_key:
+                connection.execute(
+                    "DELETE FROM document_agencies WHERE document_id = ?", (document_id,)
+                )
+                connection.execute(
+                    f"UPDATE documents SET {update_sql} WHERE id = ?",
+                    (*values, document_id),
+                )
+                changed_document_ids.add(document_id)
+        document_ids[stage_id] = document_id
+
+        staged_locations = list(staged_connection.execute(
+            "SELECT relative_xml_path, xml_tag, body_start, body_end "
+            "FROM xml_text_locations WHERE document_id = ? ORDER BY source_order",
+            (stage_id,),
+        ))
+        current_locations = list(connection.execute(
+            "SELECT relative_xml_path, xml_tag, body_start, body_end "
+            "FROM xml_text_locations WHERE document_id = ? ORDER BY source_order",
+            (document_id,),
+        ))
+        if current_row is None or staged_locations != current_locations:
+            connection.execute(
+                "DELETE FROM xml_text_locations WHERE document_id = ?", (document_id,)
+            )
+            connection.executemany(
+                """INSERT INTO xml_text_locations
+                   (title_number, document_id, source_order, relative_xml_path,
+                    xml_tag, body_start, body_end)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        title_number,
+                        document_id,
+                        order,
+                        relative_path,
+                        xml_tag,
+                        body_start,
+                        body_end,
+                    )
+                    for order, (
+                        relative_path,
+                        xml_tag,
+                        body_start,
+                        body_end,
+                    ) in enumerate(staged_locations)
+                ],
+            )
+            if current_row is not None and document_id not in changed_document_ids:
+                connection.execute(
+                    "UPDATE documents SET source_date = ? WHERE id = ?",
+                    (snapshot_date, document_id),
+                )
+
+    # Compute removals against the staging key set in Python; it is title-sized,
+    # while the rest of the CFR remains untouched.
+    old_rows = list(connection.execute(
+        "SELECT id, document_key FROM documents WHERE title_number = ?", (title_number,)
+    ))
+    removed_ids = [document_id for document_id, key in old_rows if key not in stage_keys]
+    for document_id in removed_ids:
+        connection.execute(
+            "DELETE FROM document_agencies WHERE document_id = ?", (document_id,)
+        )
+        connection.execute(
+            "DELETE FROM xml_text_locations WHERE document_id = ?", (document_id,)
+        )
+    for document_id in sorted(removed_ids, reverse=True):
+        connection.execute("DELETE FROM documents WHERE id = ?", (document_id,))
+
+    xml_node_ids = {}
+    for row in staged_connection.execute("SELECT * FROM xml_nodes ORDER BY id"):
+        stage_id = row[0]
+        values = list(row[1:])
+        stage_parent_id = values[1]
+        stage_document_id = values[2]
+        values[1] = xml_node_ids.get(stage_parent_id) if stage_parent_id is not None else None
+        values[2] = document_ids.get(stage_document_id) if stage_document_id is not None else None
+        connection.execute(
+            """INSERT INTO xml_nodes
+               (title_number, parent_id, document_id, source_order, level,
+                xml_tag, xml_path, type, identifier, volume, heading, attributes_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            values,
+        )
+        xml_node_ids[stage_id] = connection.execute(
+            "SELECT last_insert_rowid()"
+        ).fetchone()[0]
+
+    connection.execute(
+        "DELETE FROM content_versions WHERE title_number = ?", (title_number,)
+    )
+    version_columns = [
+        row[1] for row in connection.execute("PRAGMA table_info(content_versions)")
+        if row[1] != "id"
+    ]
+    version_sql = ", ".join(version_columns)
+    version_placeholders = ", ".join("?" for _ in version_columns)
+    for row in staged_connection.execute("SELECT * FROM content_versions ORDER BY id"):
+        connection.execute(
+            f"INSERT INTO content_versions ({version_sql}) "
+            f"VALUES ({version_placeholders})",
+            row[1:],
+        )
+
+    for endpoint, payload_json in staged_connection.execute(
+        "SELECT endpoint, payload_json FROM api_payloads"
+    ):
+        connection.execute(
+            "INSERT OR REPLACE INTO api_payloads (endpoint, payload_json) VALUES (?, ?)",
+            (endpoint, payload_json),
+        )
+
+    references = [
+        (row[0], row[1], json.loads(row[2]))
+        for row in connection.execute(
+            "SELECT id, agency_slug, raw_json FROM agency_cfr_references "
+            "WHERE title_number = ?",
+            (title_number,),
+        )
+    ]
+    for document_id in changed_document_ids:
+        connection.execute(
+            "DELETE FROM document_agencies WHERE document_id = ?", (document_id,)
+        )
+    _link_document_agencies(connection, {title_number: references}, title_number)
+
+
+def _refresh_agencies(connection, agencies_payload, digest):
+    connection.commit()
+    connection.execute("PRAGMA foreign_keys = OFF")
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        connection.execute("DELETE FROM document_agencies")
+        connection.execute("DELETE FROM agency_cfr_references")
+        connection.execute("DELETE FROM agencies")
+        references_by_title = _insert_agencies(connection, agencies_payload)
+        _link_document_agencies(connection, references_by_title)
+        connection.execute(
+            "INSERT OR REPLACE INTO api_payloads (endpoint, payload_json) VALUES (?, ?)",
+            (
+                "admin/agencies.json",
+                json.dumps(agencies_payload, ensure_ascii=False),
+            ),
+        )
+        connection.execute(
+            "INSERT OR REPLACE INTO source_hashes (source_key, sha256) VALUES (?, ?)",
+            ("admin/agencies.json", digest),
+        )
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.execute("PRAGMA foreign_keys = ON")
+
+
+def _replace_title_incrementally(connection, staged_path, title_number,
+                                 snapshot_date, downloads_dir):
+    staged_connection = sqlite3.connect(staged_path)
+    try:
+        _register_document_identity(staged_connection)
+        connection.commit()
+        connection.execute("PRAGMA foreign_keys = OFF")
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            _populate_sync_changes_for_title(
+                connection, staged_connection, title_number, snapshot_date
+            )
+            _copy_staged_title(
+                connection, staged_connection, title_number, snapshot_date
+            )
+            _store_title_source_hashes(connection, downloads_dir, [title_number])
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.execute("PRAGMA foreign_keys = ON")
+    finally:
+        staged_connection.close()
+
+
+def _remove_title_incrementally(connection, title_number, snapshot_date,
+                                title_metadata=None):
+    connection.commit()
+    connection.execute("PRAGMA foreign_keys = OFF")
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        _populate_sync_changes_for_title(connection, None, title_number, snapshot_date)
+        _delete_title_rows(connection, title_number)
+        if title_metadata is None:
+            connection.execute("DELETE FROM titles WHERE number = ?", (title_number,))
+        else:
+            _upsert_title(connection, title_metadata)
+        for source_key in _title_file_paths(".", title_number):
+            connection.execute(
+                "DELETE FROM source_hashes WHERE source_key = ?", (source_key,)
+            )
+        connection.execute(
+            "DELETE FROM api_payloads WHERE endpoint IN (?, ?)",
+            (
+                f"versioner/structure/title-{title_number}.json",
+                f"versioner/versions/title-{title_number}.json",
+            ),
+        )
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.execute("PRAGMA foreign_keys = ON")
+
+
+def update_database_incrementally(downloads_dir, database_path, snapshot_date,
+                                  titles_payload, agencies_payload):
+    """Update only changed title records in the persistent SQLite database."""
+    downloads_dir = Path(downloads_dir)
+    database_path = Path(database_path)
+    prepare_incremental_support(database_path, downloads_dir)
+    connection = sqlite3.connect(database_path)
+    try:
+        _register_document_identity(connection)
+        connection.execute("PRAGMA foreign_keys = ON")
+        current_titles = {int(title["number"]): title for title in titles_payload["titles"]}
+        active_titles = {
+            number: title for number, title in current_titles.items()
+            if not title.get("reserved")
+        }
+        old_titles = {
+            row[0]: bool(row[1])
+            for row in connection.execute("SELECT number, reserved FROM titles")
+        }
+        old_active_numbers = {
+            number for number, reserved in old_titles.items() if not reserved
+        }
+        hashes = dict(connection.execute("SELECT source_key, sha256 FROM source_hashes"))
+        title_hashes = {
+            number: _title_file_hashes(downloads_dir, number)
+            for number in active_titles
+        }
+        changed_titles = []
+        for number, source_hash_set in title_hashes.items():
+            if any(hashes.get(key) != digest for key, digest in source_hash_set.items()):
+                changed_titles.append(number)
+
+        agencies_digest = _hash_payload(agencies_payload)
+        if hashes.get("admin/agencies.json") != agencies_digest:
+            _refresh_agencies(connection, agencies_payload, agencies_digest)
+
+        # Keep the global title catalog current; this touches at most fifty rows.
+        for title in current_titles.values():
+            _upsert_title(connection, title)
+
+        removed_titles = sorted(old_active_numbers - set(active_titles))
+        for title_number in removed_titles:
+            _remove_title_incrementally(
+                connection,
+                title_number,
+                snapshot_date,
+                current_titles.get(title_number),
+            )
+
+        for title_number in changed_titles:
+            title = active_titles[title_number]
+            with tempfile.TemporaryDirectory(
+                prefix=f"ecfr-title-{title_number}-", dir=downloads_dir
+            ) as staging_dir:
+                staged_path = Path(staging_dir) / f"title-{title_number}.sqlite3"
+                _build_title_stage(
+                    staged_path,
+                    downloads_dir,
+                    title,
+                    snapshot_date,
+                    agencies_payload,
+                )
+                _replace_title_incrementally(
+                    connection,
+                    staged_path,
+                    title_number,
+                    snapshot_date,
+                    downloads_dir,
+                )
+
+        connection.execute(
+            "INSERT OR REPLACE INTO api_payloads (endpoint, payload_json) VALUES (?, ?)",
+            (
+                "versioner/titles.json",
+                json.dumps(titles_payload, ensure_ascii=False),
+            ),
+        )
+        present_numbers = set(current_titles)
+        for old_number in set(old_titles) - present_numbers:
+            connection.execute("DELETE FROM titles WHERE number = ?", (old_number,))
+        connection.execute(
+            "INSERT INTO metadata (key, value) VALUES ('snapshot_date', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (snapshot_date,),
+        )
+        connection.execute(
+            "DELETE FROM sync_changes WHERE upload_status = 'uploaded'"
+        )
+        pending_count = connection.execute(
+            "SELECT count(*) FROM sync_changes WHERE upload_status = 'pending'"
+        ).fetchone()[0]
+        connection.execute(
+            "INSERT INTO metadata (key, value) VALUES ('pending_change_count', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(pending_count),),
+        )
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
     return database_path
