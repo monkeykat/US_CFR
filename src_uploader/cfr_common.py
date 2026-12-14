@@ -40,6 +40,21 @@ CREATE TABLE IF NOT EXISTS cfr_title_blobs (
     updated_at TEXT NOT NULL,
     PRIMARY KEY(title_number, xml_sha256)
 );
+CREATE TABLE IF NOT EXISTS cfr_xml_blobs (
+    title_number INTEGER NOT NULL,
+    unit_path TEXT NOT NULL,
+    unit_type TEXT NOT NULL,
+    unit_identifier TEXT,
+    xml_sha256 TEXT NOT NULL,
+    blob_name TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'pending',
+    is_current INTEGER NOT NULL DEFAULT 1,
+    error TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(title_number, unit_path, xml_sha256)
+);
+CREATE INDEX IF NOT EXISTS cfr_xml_blobs_by_title_current
+    ON cfr_xml_blobs(title_number, is_current, status);
 CREATE TABLE IF NOT EXISTS cfr_stale_blob_names (
     title_number INTEGER NOT NULL,
     blob_name TEXT PRIMARY KEY,

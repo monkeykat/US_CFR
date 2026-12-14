@@ -18,7 +18,6 @@ from . import config
 from .cfr_common import (
     chunk_id,
     cosmos_document_id,
-    cfr_title_group_id,
     open_source_database,
     open_vector_database,
     qdrant_point_id,
@@ -33,11 +32,6 @@ from .cfr_common import (
 
 
 TEXT_TYPES = {"section", "appendix"}
-
-
-def _title_blob_name(title_number: int, xml_hash: str) -> str:
-    group_id = cfr_title_group_id(config.CFR_GROUP_UUID, title_number)
-    return f"{group_id}/title-{title_number}-{xml_hash}.xml"
 
 
 def _embedding_config_hash() -> str:
@@ -77,7 +71,9 @@ def _get_changed_titles(source: sqlite3.Connection, vector: sqlite3.Connection) 
         return titles | changed
     source_titles = {
         int(row[0]): sha256_json(json.loads(row[1]))
-        for row in source.execute("SELECT number, raw_json FROM titles")
+        for row in source.execute(
+            "SELECT number, raw_json FROM titles WHERE reserved = 0"
+        )
     }
     source_xml_hashes = dict(
         source.execute(
@@ -96,11 +92,6 @@ def _get_changed_titles(source: sqlite3.Connection, vector: sqlite3.Connection) 
         downloaded_xml_hash = source_xml_hashes.get(f"title-{title_number}.xml")
         if downloaded_xml_hash and (prior is None or prior[1] != downloaded_xml_hash):
             changed.add(title_number)
-        if prior is not None and prior[1] and prior[2] != _title_blob_name(
-            title_number, prior[1]
-        ):
-            changed.add(title_number)
-
     agencies = source.execute(
         "SELECT payload_json FROM api_payloads WHERE endpoint = 'admin/agencies.json'"
     ).fetchone()
@@ -525,41 +516,27 @@ def _prepare_title(
             "UPDATE cfr_title_blobs SET is_current = 0, updated_at = ? WHERE title_number = ?",
             (utc_now(), title_number),
         )
+        vector.execute(
+            "UPDATE cfr_xml_blobs SET is_current = 0, updated_at = ? WHERE title_number = ?",
+            (utc_now(), title_number),
+        )
         return 0, len(old_keys), old_keys
 
     xml_path = config.DOWNLOADS_DIR / f"title-{title_number}.xml"
     if not xml_path.is_file():
         raise FileNotFoundError(f"Downloaded XML missing for Title {title_number}: {xml_path}")
     xml_hash = sha256_file(xml_path)
-    blob_name = _title_blob_name(title_number, xml_hash)
     title_hash = sha256_json(json.loads(title_row[1]))
     previous_xml_hash = prior_title["xml_sha256"] if prior_title else None
     previous_title_hash = prior_title["metadata_hash"] if prior_title else None
-    previous_blob_name = prior_title["xml_blob_name"] if prior_title else None
     xml_changed = previous_xml_hash != xml_hash
-    blob_path_changed = previous_blob_name != blob_name
     metadata_changed = previous_title_hash != title_hash
 
-    prior_blob = vector.execute(
-        "SELECT blob_name FROM cfr_title_blobs WHERE title_number = ? "
-        "AND xml_sha256 = ?",
-        (title_number, xml_hash),
-    ).fetchone()
-    if prior_blob and prior_blob[0] != blob_name:
+    if xml_changed:
         vector.execute(
-            "INSERT OR IGNORE INTO cfr_stale_blob_names "
-            "(title_number, blob_name, updated_at) VALUES (?, ?, ?)",
-            (title_number, prior_blob[0], utc_now()),
-        )
-    if (
-        previous_xml_hash == xml_hash
-        and previous_blob_name
-        and previous_blob_name != blob_name
-    ):
-        vector.execute(
-            "INSERT OR IGNORE INTO cfr_stale_blob_names "
-            "(title_number, blob_name, updated_at) VALUES (?, ?, ?)",
-            (title_number, previous_blob_name, utc_now()),
+            "UPDATE cfr_title_blobs SET is_current = 0, updated_at = ? "
+            "WHERE title_number = ? AND is_current = 1",
+            (utc_now(), title_number),
         )
 
     vector.execute(
@@ -570,16 +547,12 @@ def _prepare_title(
              title_name = excluded.title_name,
              metadata_hash = excluded.metadata_hash,
              xml_sha256 = excluded.xml_sha256,
-             xml_blob_name = CASE
-                WHEN ? THEN NULL
-                ELSE cfr_titles.xml_blob_name END,
+             xml_blob_name = NULL,
              blob_status = CASE
-                WHEN ?
-                  OR cfr_titles.blob_status <> 'succeeded'
+                WHEN ? OR cfr_titles.blob_status <> 'succeeded'
                 THEN 'pending' ELSE cfr_titles.blob_status END,
              blob_error = CASE
-                WHEN ? THEN NULL
-                ELSE cfr_titles.blob_error END,
+                WHEN ? THEN NULL ELSE cfr_titles.blob_error END,
              updated_at = excluded.updated_at""",
         (
             title_number,
@@ -587,38 +560,10 @@ def _prepare_title(
             title_hash,
             xml_hash,
             utc_now(),
-            int(xml_changed or blob_path_changed),
-            int(xml_changed or blob_path_changed),
-            int(xml_changed or blob_path_changed),
+            int(xml_changed),
+            int(xml_changed),
         ),
     )
-    vector.execute(
-        "UPDATE cfr_title_blobs SET is_current = 0, updated_at = ? "
-        "WHERE title_number = ? AND xml_sha256 <> ?",
-        (utc_now(), title_number, xml_hash),
-    )
-    vector.execute(
-        """INSERT INTO cfr_title_blobs
-           (title_number, xml_sha256, blob_name, status, is_current, updated_at)
-           VALUES (?, ?, ?, 'pending', 1, ?)
-           ON CONFLICT(title_number, xml_sha256) DO UPDATE SET
-             status = CASE WHEN cfr_title_blobs.blob_name IS NOT excluded.blob_name
-                           THEN 'pending' ELSE cfr_title_blobs.status END,
-             error = CASE WHEN cfr_title_blobs.blob_name IS NOT excluded.blob_name
-                          THEN NULL ELSE cfr_title_blobs.error END,
-             blob_name = excluded.blob_name,
-             is_current = 1,
-             updated_at = excluded.updated_at""",
-        (title_number, xml_hash, blob_name, utc_now()),
-    )
-    if blob_path_changed:
-        vector.execute(
-            "UPDATE cfr_documents SET cosmos_status = 'pending', cosmos_error = NULL, "
-            "updated_at = ? WHERE title_number = ? AND active = 1 AND EXISTS ("
-            "SELECT 1 FROM cfr_chunks c WHERE c.document_key = cfr_documents.document_key "
-            "AND c.is_current = 1 AND c.is_selected = 1)",
-            (utc_now(), title_number),
-        )
 
     by_id, _ = _title_rows(source, title_number)
     current_documents = {
@@ -664,12 +609,6 @@ def _prepare_title(
                 vector,
                 force_rechunk=force_rechunk,
             )
-            if xml_changed:
-                vector.execute(
-                    "UPDATE cfr_documents SET cosmos_status = 'pending' "
-                    "WHERE document_key = ?",
-                    (key,),
-                )
             updated += int(changed or xml_changed or metadata_changed)
             metadata_updates += int(changed_metadata or xml_changed or metadata_changed)
         elif previous[2] == 0:

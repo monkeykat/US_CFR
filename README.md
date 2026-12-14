@@ -84,6 +84,20 @@ state; if a pending change is reversed before upload, its tag is cleared. This
 keeps the feed bounded to one outstanding old/new comparison per item rather than
 storing a full snapshot history.
 
+For a persistent audit list, `change_log` appends one row for each document that
+actually changed between snapshots. It is not cleared when upload tags are
+acknowledged, and it contains no rows for unchanged documents. It records the
+change type, changed fields, old/new labels and hierarchy, and old/new text hashes;
+it does not duplicate full section text. View the log with:
+
+```sql
+SELECT snapshot_date, change_tag, title_number, document_type, identifier,
+       changed_fields_json, old_label, new_label,
+       old_path_json, new_path_json, old_body_sha256, new_body_sha256
+FROM change_log
+ORDER BY change_id DESC;
+```
+
 To read section text in the original title order, join each XML node to its text:
 
 ```sql
@@ -157,9 +171,9 @@ rather than repeated in every Qdrant payload.
 
 Set `CFR_MAX_CHUNKS` in `.env` to cap a trial run; `0` (the default) means no
 cap. For example, `CFR_MAX_CHUNKS=100` embeds and uploads at most the first 100
-chunks in stable title/document order. The pipeline still uploads all title XML
-files and CFR group metadata, but only uploads Cosmos source records that have
-selected chunks. It still scans the full corpus to prepare local chunk records
+chunks in stable title/document order. The pipeline still uploads all Part-level
+and standalone XML fragments plus CFR group metadata, while Cosmos source
+records are limited to documents with selected chunks. It still scans the full corpus to prepare local chunk records
 before applying the cap. Changing this setting re-evaluates the selection,
 uploads newly selected chunks, and removes points that are no longer selected.
 
@@ -172,7 +186,7 @@ formed from `groupID` and `documentName`; the Blob container comes from backend
 configuration. Each Title has its own deterministic `groupID`, derived from
 `GROUP_UUID`. The item does not duplicate chunk locations or other source
 metadata. Qdrant's `cosmos_id` resolves the Cosmos item, whose `xmlHierarchy`
-gives the section-level location in the title XML.
+gives the section-level location in its XML fragment.
 
 The Cosmos document-groups container has one CFR group item per Title. Its CFR
 metadata entry has `metadata_group: "CFR"` and `metadata_subgroup: "Title N"`
@@ -181,19 +195,21 @@ general/specific metadata shape and uses CFR identifiers. Its hierarchy covers
 Title, Subtitle, Chapter, Subchapter, Part, Subpart, and Section. Sections are
 nested beneath their Subpart when one exists; when an optional level is absent,
 the tree skips it and nests the Section under the nearest available parent.
+The specific content-type filters include CFR Sections and CFR Appendices.
 Agency filters are omitted. Other metadata groups on the legacy shared group
 item are preserved when it is retired.
 
-The original XML is uploaded once per distinct title content hash directly
-under that Title's group prefix as `<TITLE_GROUP_ID>/title-<number>-<sha256>.xml`.
-Unchanged XML reuses its existing Blob. A changed title gets a new content-addressed Blob;
-the old Blob is removed only after the active Cosmos items and Qdrant points
-have been updated.
+Each title XML file is split into Part-level XML fragments and uploaded directly
+under that Title's group prefix, with no subfolders. Each fragment retains its
+Title, Subtitle, Chapter, and other ancestor wrappers and headings. Sections or
+appendices without a Part ancestor become individual fragments. Unchanged fragments reuse their
+content-addressed Blobs. Changed fragments get new names, and replaced Blobs are
+removed only after active Cosmos items and Qdrant points have been updated.
 The XML remains private in Blob Storage. A frontend should request a short-lived
 SAS URL or a rendered excerpt through its backend; it should not contain the
 storage connection string. It can use the Qdrant `cosmos_id` to fetch the Cosmos
 source item, build the Blob path from `groupID` and `documentName`, and use
-`xmlHierarchy` to locate the relevant section in the title XML.
+`xmlHierarchy` to locate the relevant section in the XML fragment.
 
 Each title group's general CFR filters use the CFR hierarchy identifiers, so
 Title values are `1`, `2`, and so on. Section choices are scoped to the title

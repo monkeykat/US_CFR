@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import argparse
 import array
+import copy
+import hashlib
 import json
+import re
 import sqlite3
 import sys
+import time
 from collections import defaultdict
 from itertools import islice
 from pathlib import Path
 from typing import Any
+import xml.etree.ElementTree as ET
 
 from . import config
 from .cfr_common import (
@@ -29,7 +34,10 @@ from .cfr_common import (
 
 
 QDRANT_PAYLOAD_SCHEMA_VERSION = "6"
-COSMOS_DOCUMENT_SCHEMA_VERSION = "4"
+# Bump when document ownership/group assignment changes so existing Cosmos
+# records are upserted into their title-specific group partitions.
+COSMOS_DOCUMENT_SCHEMA_VERSION = "7"
+BLOB_ARTIFACT_SCHEMA_VERSION = "2"
 
 
 def _hierarchy_filter_definition(
@@ -142,7 +150,112 @@ def _cosmos_items_with_id(container: Any, item_id: str) -> list[dict[str, Any]]:
     return list(rows)
 
 
-def _write_blob_files(vector: sqlite3.Connection) -> tuple[int, int]:
+def _xml_shell(element: ET.Element) -> ET.Element:
+    shell = ET.Element(element.tag, dict(element.attrib))
+    if element.text and element.text.strip():
+        shell.text = element.text
+    for child in element:
+        if str(child.tag).upper() == "HEAD":
+            shell.append(copy.deepcopy(child))
+    return shell
+
+
+def _iter_xml_fragments(path: Path):
+    """Yield Part fragments and standalone sections/appendices without a Part."""
+    from src.ecfr_database import _XmlEntityReader
+
+    stack: list[ET.Element] = []
+    path_stack: list[str] = []
+    child_counts: list[dict[str, int]] = []
+    root_element = None
+    root_path = None
+    fragments_yielded = 0
+
+    with path.open("rb") as stream:
+        events = ET.iterparse(_XmlEntityReader(stream), events=("start", "end"))
+        for event, element in events:
+            if event == "start":
+                tag = str(element.tag).upper()
+                if child_counts:
+                    counts = child_counts[-1]
+                    counts[tag] = counts.get(tag, 0) + 1
+                    element_path = f"{path_stack[-1]}/{tag}[{counts[tag]}]"
+                else:
+                    element_path = f"/{tag}[1]"
+                    root_element = element
+                    root_path = element_path
+                stack.append(element)
+                path_stack.append(element_path)
+                child_counts.append({})
+                continue
+
+            node_type = str(element.attrib.get("TYPE", "")).upper()
+            ancestor_types = [
+                str(ancestor.attrib.get("TYPE", "")).upper()
+                for ancestor in stack[:-1]
+            ]
+            has_part = "PART" in ancestor_types
+            unit_type = None
+            if node_type == "PART" and not has_part:
+                unit_type = "part"
+            elif node_type in {"SECTION", "APPENDIX"} and not has_part:
+                unit_type = node_type.casefold()
+
+            if unit_type:
+                parent = stack[-2] if len(stack) > 1 else None
+                wrapper = _xml_shell(stack[0])
+                wrapper_parent = wrapper
+                for ancestor in stack[1:-1]:
+                    shell = _xml_shell(ancestor)
+                    wrapper_parent.append(shell)
+                    wrapper_parent = shell
+                original_tail = element.tail
+                element.tail = None
+                wrapper_parent.append(element)
+                payload = ET.tostring(wrapper, encoding="utf-8", xml_declaration=True)
+                wrapper_parent.remove(element)
+                element.tail = original_tail
+                fragments_yielded += 1
+                yield (
+                    path_stack[-1],
+                    unit_type,
+                    element.attrib.get("N"),
+                    payload,
+                )
+                if parent is not None:
+                    parent.remove(element)
+                element.clear()
+
+            stack.pop()
+            path_stack.pop()
+            child_counts.pop()
+
+    if fragments_yielded == 0 and root_element is not None:
+        payload = ET.tostring(root_element, encoding="utf-8", xml_declaration=True)
+        yield root_path or "/ECFR[1]", "title", path.stem.removeprefix("title-"), payload
+
+
+def _xml_blob_name(
+    title_number: int, unit_path: str, unit_type: str, identifier: str | None, xml_hash: str
+) -> str:
+    group_id = cfr_title_group_id(config.CFR_GROUP_UUID, title_number)
+    label = re.sub(r"[^A-Za-z0-9]+", "-", identifier or "unlabeled").strip("-").lower()
+    label = label[:36] or "unlabeled"
+    path_hash = hashlib.sha256(unit_path.encode("utf-8")).hexdigest()[:10]
+    return (
+        f"{group_id}/title-{title_number}-{unit_type}-{label}-"
+        f"{path_hash}-{xml_hash[:20]}.xml"
+    )
+
+
+def _path_prefixes(xml_path: str) -> list[str]:
+    pieces = [piece for piece in xml_path.split("/") if piece]
+    return ["/" + "/".join(pieces[:index]) for index in range(len(pieces), 0, -1)]
+
+
+def _write_blob_files(
+    source: sqlite3.Connection, vector: sqlite3.Connection
+) -> tuple[int, int]:
     from azure.storage.blob import ContentSettings
 
     service, container = _azure_clients()
@@ -154,74 +267,219 @@ def _write_blob_files(vector: sqlite3.Connection) -> tuple[int, int]:
             f"retries={config.AZURE_BLOB_RETRY_COUNT}",
             flush=True,
         )
-        rows = vector.execute(
-            "SELECT * FROM cfr_title_blobs WHERE is_current = 1 "
+        titles = vector.execute(
+            "SELECT title_number, xml_sha256 FROM cfr_titles "
+            "WHERE xml_sha256 IS NOT NULL AND blob_status <> 'succeeded' "
             "ORDER BY title_number"
         ).fetchall()
-        for row in rows:
-            path = config.DOWNLOADS_DIR / f"title-{row['title_number']}.xml"
+        for title_index, title in enumerate(titles, start=1):
+            title_number = int(title["title_number"])
+            xml_path = config.DOWNLOADS_DIR / f"title-{title_number}.xml"
+            title_failed = 0
+            unit_blob_names: dict[str, str] = {}
             try:
-                if not path.is_file():
-                    raise FileNotFoundError(f"Title XML is missing: {path}")
-                actual_hash = sha256_file(path)
-                if actual_hash != row["xml_sha256"]:
+                if not xml_path.is_file():
+                    raise FileNotFoundError(f"Title XML is missing: {xml_path}")
+                actual_hash = sha256_file(xml_path)
+                if actual_hash != title["xml_sha256"]:
                     raise RuntimeError(
-                        f"Title {row['title_number']} changed after vectorization; rerun the CFR pipeline"
+                        f"Title {title_number} changed after vectorization; rerun the CFR pipeline"
                     )
-                blob = container.get_blob_client(row["blob_name"])
-                if not blob.exists():
-                    print(
-                        f"[cfr-blob] Uploading Title {row['title_number']} "
-                        f"({path.stat().st_size:,} bytes)",
-                        flush=True,
-                    )
-                    with path.open("rb") as stream:
-                        blob.upload_blob(
-                            stream,
-                            overwrite=False,
-                            metadata={
-                                "group_id": cfr_title_group_id(
-                                    config.CFR_GROUP_UUID, row["title_number"]
-                                ),
-                                "title_number": str(row["title_number"]),
-                                "sha256": row["xml_sha256"],
-                                "artifact_type": "cfr_title_xml",
-                            },
-                            content_settings=ContentSettings(
-                                content_type="application/xml; charset=utf-8"
-                            ),
-                            max_concurrency=1,
-                        )
                 vector.execute(
-                    "UPDATE cfr_title_blobs SET status = 'succeeded', error = NULL, "
-                    "updated_at = ? WHERE title_number = ? AND xml_sha256 = ?",
-                    (utc_now(), row["title_number"], row["xml_sha256"]),
-                )
-                vector.execute(
-                    "UPDATE cfr_titles SET xml_blob_name = ?, blob_status = 'succeeded', "
-                    "blob_error = NULL, updated_at = ? WHERE title_number = ?",
-                    (row["blob_name"], utc_now(), row["title_number"]),
+                    "UPDATE cfr_xml_blobs SET is_current = 0, updated_at = ? "
+                    "WHERE title_number = ? AND is_current = 1",
+                    (utc_now(), title_number),
                 )
                 vector.commit()
-                succeeded += 1
                 print(
-                    f"[cfr-blob] Title {row['title_number']} source available at {row['blob_name']}",
+                    f"[cfr-blob] Splitting Title {title_number} ({xml_path.stat().st_size:,} bytes)",
+                    flush=True,
+                )
+                for unit_index, (unit_path, unit_type, identifier, payload) in enumerate(
+                    _iter_xml_fragments(xml_path), start=1
+                ):
+                    fragment_hash = hashlib.sha256(payload).hexdigest()
+                    blob_name = _xml_blob_name(
+                        title_number, unit_path, unit_type, identifier, fragment_hash
+                    )
+                    if unit_index == 1 or unit_index % 25 == 0 or len(payload) >= 8 * 1024 * 1024:
+                        print(
+                            f"[cfr-blob] Title {title_number} {unit_type} "
+                            f"{identifier or unit_path}: fragment {unit_index:,}, "
+                            f"{len(payload):,} bytes",
+                            flush=True,
+                        )
+                    old = vector.execute(
+                        "SELECT blob_name FROM cfr_xml_blobs WHERE title_number = ? "
+                        "AND unit_path = ? AND xml_sha256 = ?",
+                        (title_number, unit_path, fragment_hash),
+                    ).fetchone()
+                    if old and old[0] != blob_name:
+                        vector.execute(
+                            "INSERT OR IGNORE INTO cfr_stale_blob_names "
+                            "(title_number, blob_name, updated_at) VALUES (?, ?, ?)",
+                            (title_number, old[0], utc_now()),
+                        )
+                    vector.execute(
+                        """INSERT INTO cfr_xml_blobs
+                           (title_number, unit_path, unit_type, unit_identifier, xml_sha256,
+                            blob_name, status, is_current, error, updated_at)
+                           VALUES (?, ?, ?, ?, ?, ?, 'pending', 1, NULL, ?)
+                           ON CONFLICT(title_number, unit_path, xml_sha256) DO UPDATE SET
+                             unit_type = excluded.unit_type,
+                             unit_identifier = excluded.unit_identifier,
+                             status = CASE WHEN cfr_xml_blobs.blob_name <> excluded.blob_name
+                                           THEN 'pending' ELSE cfr_xml_blobs.status END,
+                             error = CASE WHEN cfr_xml_blobs.blob_name <> excluded.blob_name
+                                          THEN NULL ELSE cfr_xml_blobs.error END,
+                             blob_name = excluded.blob_name,
+                             is_current = 1,
+                             updated_at = excluded.updated_at""",
+                        (
+                            title_number,
+                            unit_path,
+                            unit_type,
+                            identifier,
+                            fragment_hash,
+                            blob_name,
+                            utc_now(),
+                        ),
+                    )
+                    vector.commit()
+                    try:
+                        blob = container.get_blob_client(blob_name)
+                        if not blob.exists():
+                            blob.upload_blob(
+                                payload,
+                                overwrite=False,
+                                metadata={
+                                    "group_id": cfr_title_group_id(
+                                        config.CFR_GROUP_UUID, title_number
+                                    ),
+                                    "title_number": str(title_number),
+                                    "xml_sha256": fragment_hash,
+                                    "xml_path": hashlib.sha256(
+                                        unit_path.encode("utf-8")
+                                    ).hexdigest(),
+                                    "artifact_type": f"cfr_{unit_type}_xml",
+                                },
+                                content_settings=ContentSettings(
+                                    content_type="application/xml; charset=utf-8"
+                                ),
+                                max_concurrency=1,
+                            )
+                        vector.execute(
+                            "UPDATE cfr_xml_blobs SET status = 'succeeded', error = NULL, "
+                            "updated_at = ? WHERE title_number = ? AND unit_path = ? "
+                            "AND xml_sha256 = ?",
+                            (utc_now(), title_number, unit_path, fragment_hash),
+                        )
+                        vector.commit()
+                        unit_blob_names[unit_path] = blob_name
+                        succeeded += 1
+                    except Exception as exc:
+                        vector.execute(
+                            "UPDATE cfr_xml_blobs SET status = 'failed', error = ?, "
+                            "updated_at = ? WHERE title_number = ? AND unit_path = ? "
+                            "AND xml_sha256 = ?",
+                            (str(exc), utc_now(), title_number, unit_path, fragment_hash),
+                        )
+                        vector.commit()
+                        record_event(
+                            vector,
+                            "blob",
+                            f"Title {title_number} {unit_type} {identifier or unit_path}",
+                            str(exc),
+                        )
+                        title_failed += 1
+                        failed += 1
+                        print(
+                            f"[cfr-blob] ERROR Title {title_number} {unit_type} "
+                            f"{identifier or unit_path}: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
+                node_paths = {
+                    int(row[0]): row[1]
+                    for row in source.execute(
+                        "SELECT document_id, xml_path FROM xml_nodes "
+                        "WHERE title_number = ? AND document_id IS NOT NULL "
+                        "ORDER BY source_order",
+                        (title_number,),
+                    )
+                }
+                document_rows = vector.execute(
+                    "SELECT document_key, source_id, xml_path, xml_blob_name "
+                    "FROM cfr_documents WHERE title_number = ? AND active = 1",
+                    (title_number,),
+                ).fetchall()
+                mappings = []
+                unmapped = []
+                for document in document_rows:
+                    xml_path_value = document["xml_path"] or node_paths.get(
+                        document["source_id"]
+                    )
+                    blob_name = next(
+                        (
+                            unit_blob_names[prefix]
+                            for prefix in _path_prefixes(xml_path_value or "")
+                            if prefix in unit_blob_names
+                        ),
+                        None,
+                    )
+                    if blob_name is None:
+                        unmapped.append(document["document_key"])
+                        continue
+                    mappings.append(
+                        (blob_name, int(blob_name != document["xml_blob_name"]), document["document_key"])
+                    )
+                if unmapped:
+                    raise RuntimeError(
+                        f"Could not map {len(unmapped):,} active source record(s) to a Part/standalone XML blob; "
+                        f"first document key: {unmapped[0]}"
+                    )
+                vector.executemany(
+                    "UPDATE cfr_documents SET xml_blob_name = ?, "
+                    "cosmos_status = CASE WHEN ? = 1 AND EXISTS ("
+                    "SELECT 1 FROM cfr_chunks c WHERE c.document_key = cfr_documents.document_key "
+                    "AND c.is_current = 1 AND c.is_selected = 1) THEN 'pending' ELSE cosmos_status END, "
+                    "cosmos_error = CASE WHEN ? = 1 THEN NULL ELSE cosmos_error END, "
+                    "updated_at = ? WHERE document_key = ?",
+                    [
+                        (blob_name, changed, changed, utc_now(), document_key)
+                        for blob_name, changed, document_key in mappings
+                    ],
+                )
+                vector.commit()
+                if title_failed:
+                    raise RuntimeError(f"{title_failed:,} XML blob upload(s) failed")
+                vector.execute(
+                    "UPDATE cfr_titles SET xml_blob_name = NULL, blob_status = 'succeeded', "
+                    "blob_error = NULL, updated_at = ? WHERE title_number = ?",
+                    (utc_now(), title_number),
+                )
+                vector.commit()
+                print(
+                    f"[cfr-blob] Title {title_number}: prepared {len(unit_blob_names):,} "
+                    f"Part/standalone XML blob(s) ({title_index:,}/{len(titles):,} titles)",
                     flush=True,
                 )
             except Exception as exc:
                 vector.execute(
-                    "UPDATE cfr_title_blobs SET status = 'failed', error = ?, updated_at = ? "
-                    "WHERE title_number = ? AND xml_sha256 = ?",
-                    (str(exc), utc_now(), row["title_number"], row["xml_sha256"]),
+                    "UPDATE cfr_titles SET blob_status = 'failed', blob_error = ?, "
+                    "updated_at = ? WHERE title_number = ?",
+                    (str(exc), utc_now(), title_number),
                 )
-                vector.execute(
-                    "UPDATE cfr_titles SET blob_status = 'failed', blob_error = ?, updated_at = ? "
-                    "WHERE title_number = ?",
-                    (str(exc), utc_now(), row["title_number"]),
+                vector.commit()
+                record_event(vector, "blob", str(title_number), str(exc))
+                if not title_failed:
+                    failed += 1
+                print(
+                    f"[cfr-blob] ERROR Title {title_number}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
                 )
-                record_event(vector, "blob", str(row["title_number"]), str(exc))
-                failed += 1
-                print(f"[cfr-blob] ERROR Title {row['title_number']}: {exc}", file=sys.stderr)
     finally:
         service.close()
     return succeeded, failed
@@ -533,6 +791,8 @@ def _cosmos_document(
 def _upsert_pending_cosmos_documents(
     source: sqlite3.Connection, vector: sqlite3.Connection
 ) -> tuple[int, int]:
+    from threading import Event, Lock, Thread
+
     print(
         f"[cfr-cosmos] Target: "
         f"{config.CFR_COSMOS_DATABASE}/{config.CFR_COSMOS_DOCS_CONTAINER}",
@@ -542,10 +802,54 @@ def _upsert_pending_cosmos_documents(
         config.CFR_COSMOS_DOCS_CONTAINER, "document"
     )
     succeeded = failed = 0
+    total = 0
+    started_at = time.monotonic()
+    progress_state = {
+        "completed": 0,
+        "succeeded": 0,
+        "failed": 0,
+        "current": None,
+    }
+    progress_lock = Lock()
+    stop_progress = Event()
+    progress_thread = None
+
+    def format_duration(seconds: float) -> str:
+        total_seconds = max(0, int(seconds))
+        hours, remainder = divmod(total_seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        if hours:
+            return f"{hours}h{minutes:02}m"
+        return f"{minutes}m{seconds:02}s"
+
+    def report_progress(*, heartbeat: bool = False) -> None:
+        with progress_lock:
+            completed = progress_state["completed"]
+            completed_ok = progress_state["succeeded"]
+            completed_failed = progress_state["failed"]
+            current = progress_state["current"]
+        elapsed = max(time.monotonic() - started_at, 0.001)
+        remaining = max(total - completed, 0)
+        rate = completed / elapsed
+        eta = format_duration(remaining / rate) if rate else "calculating"
+        label = "Heartbeat" if heartbeat else "Progress"
+        current_text = f"; working on {current}" if heartbeat and current else ""
+        percent = completed / total * 100 if total else 100.0
+        print(
+            f"[cfr-cosmos] {label} {completed:,}/{total:,} ({percent:.1f}%); "
+            f"succeeded={completed_ok:,}, failed={completed_failed:,}, "
+            f"remaining={remaining:,}; rate={rate:.1f}/s; "
+            f"elapsed={format_duration(elapsed)}, ETA={eta}{current_text}",
+            flush=True,
+        )
+
+    def progress_heartbeat() -> None:
+        while not stop_progress.wait(15):
+            report_progress(heartbeat=True)
+
     try:
         rows = vector.execute(
-            "SELECT d.*, t.xml_blob_name AS title_blob_name, t.xml_sha256 AS title_xml_sha256, "
-            "t.blob_status AS title_blob_status FROM cfr_documents d "
+            "SELECT d.*, t.blob_status AS title_blob_status FROM cfr_documents d "
             "JOIN cfr_titles t ON t.title_number = d.title_number "
             "WHERE d.active = 1 AND d.embed_status = 'succeeded' "
             "AND d.cosmos_status <> 'succeeded' AND t.blob_status = 'succeeded' "
@@ -556,10 +860,19 @@ def _upsert_pending_cosmos_documents(
         ).fetchall()
         total = len(rows)
         print(f"[cfr-cosmos] Upserting {total:,} source record(s)", flush=True)
+        if total:
+            progress_thread = Thread(target=progress_heartbeat, daemon=True)
+            progress_thread.start()
         cached_title_number = None
         nodes_by_id: dict[int, dict[str, Any]] = {}
         nodes_by_document: dict[int, dict[str, Any]] = {}
         for index, row in enumerate(rows, start=1):
+            current_item = (
+                f"Title {row['title_number']} {row['document_type']} "
+                f"{row['identifier']}"
+            )
+            with progress_lock:
+                progress_state["current"] = current_item
             vector.execute(
                 "UPDATE cfr_documents SET cosmos_status = 'pending', cosmos_error = NULL "
                 "WHERE document_key = ?",
@@ -576,12 +889,15 @@ def _upsert_pending_cosmos_documents(
                 if any(chunk["embedding_status"] != "succeeded" for chunk in chunk_rows):
                     raise RuntimeError("At least one current chunk does not have an embedding")
                 blob_row = vector.execute(
-                    "SELECT blob_name, xml_sha256 FROM cfr_title_blobs "
-                    "WHERE title_number = ? AND is_current = 1 AND status = 'succeeded'",
-                    (row["title_number"],),
+                    "SELECT blob_name, xml_sha256 FROM cfr_xml_blobs "
+                    "WHERE blob_name = ? AND title_number = ? AND is_current = 1 "
+                    "AND status = 'succeeded'",
+                    (row["xml_blob_name"], row["title_number"]),
                 ).fetchone()
                 if blob_row is None:
-                    raise RuntimeError("Title XML has not been uploaded successfully")
+                    raise RuntimeError(
+                        "Chapter/part XML has not been uploaded successfully"
+                    )
                 title_number = int(row["title_number"])
                 if title_number != cached_title_number:
                     nodes_by_id, nodes_by_document = _xml_hierarchy_nodes_by_title(
@@ -643,13 +959,17 @@ def _upsert_pending_cosmos_documents(
                     file=sys.stderr,
                     flush=True,
                 )
-            if index % 1000 == 0 or index == total:
-                print(
-                    f"[cfr-cosmos] Progress {index:,}/{total:,}; "
-                    f"succeeded={succeeded:,}, failed={failed:,}",
-                    flush=True,
-                )
+            with progress_lock:
+                progress_state["completed"] = index
+                progress_state["succeeded"] = succeeded
+                progress_state["failed"] = failed
+                progress_state["current"] = None
+            if index % 250 == 0 or index == total:
+                report_progress()
     finally:
+        stop_progress.set()
+        if progress_thread is not None:
+            progress_thread.join(timeout=1)
         client.close()
     return succeeded, failed
 
@@ -1050,7 +1370,8 @@ def _remove_stale_blobs(vector: sqlite3.Connection) -> tuple[int, int]:
     deleted = failed = 0
     try:
         rows = vector.execute(
-            "SELECT b.title_number, b.xml_sha256, b.blob_name, 'title_blobs' AS source "
+            "SELECT b.title_number, b.xml_sha256, b.blob_name, "
+            "'title_blobs' AS source, NULL AS unit_path "
             "FROM cfr_title_blobs b WHERE b.is_current = 0 AND NOT EXISTS ("
             "SELECT 1 FROM cfr_documents d WHERE d.active = 1 "
             "AND d.xml_blob_name = b.blob_name) AND NOT EXISTS ("
@@ -1058,8 +1379,18 @@ def _remove_stale_blobs(vector: sqlite3.Connection) -> tuple[int, int]:
             "AND (d.active = 0 OR (d.active = 1 AND "
             "(d.embed_status <> 'succeeded' OR d.cosmos_status <> 'succeeded' "
             "OR d.qdrant_status <> 'succeeded')))) UNION ALL "
+            "SELECT b.title_number, b.xml_sha256, b.blob_name, "
+            "'xml_blobs' AS source, b.unit_path FROM cfr_xml_blobs b "
+            "WHERE b.is_current = 0 AND NOT EXISTS ("
+            "SELECT 1 FROM cfr_documents d WHERE d.active = 1 "
+            "AND d.xml_blob_name = b.blob_name) AND NOT EXISTS ("
+            "SELECT 1 FROM cfr_documents d WHERE d.title_number = b.title_number "
+            "AND (d.active = 0 OR (d.active = 1 AND "
+            "(d.embed_status <> 'succeeded' OR d.cosmos_status <> 'succeeded' "
+            "OR d.qdrant_status <> 'succeeded')))) UNION ALL "
             "SELECT b.title_number, NULL AS xml_sha256, b.blob_name, "
-            "'stale_names' AS source FROM cfr_stale_blob_names b WHERE NOT EXISTS ("
+            "'stale_names' AS source, NULL AS unit_path FROM cfr_stale_blob_names b "
+            "WHERE NOT EXISTS ("
             "SELECT 1 FROM cfr_documents d WHERE d.active = 1 "
             "AND d.xml_blob_name = b.blob_name) AND NOT EXISTS ("
             "SELECT 1 FROM cfr_documents d WHERE d.title_number = b.title_number "
@@ -1078,6 +1409,12 @@ def _remove_stale_blobs(vector: sqlite3.Connection) -> tuple[int, int]:
                         "AND xml_sha256 = ?",
                         (row["title_number"], row["xml_sha256"]),
                     )
+                elif row["source"] == "xml_blobs":
+                    vector.execute(
+                        "DELETE FROM cfr_xml_blobs WHERE title_number = ? "
+                        "AND unit_path = ? AND xml_sha256 = ?",
+                        (row["title_number"], row["unit_path"], row["xml_sha256"]),
+                    )
                 else:
                     vector.execute(
                         "DELETE FROM cfr_stale_blob_names WHERE blob_name = ?",
@@ -1095,6 +1432,12 @@ def _remove_stale_blobs(vector: sqlite3.Connection) -> tuple[int, int]:
                                 "DELETE FROM cfr_title_blobs WHERE title_number = ? "
                                 "AND xml_sha256 = ?",
                                 (row["title_number"], row["xml_sha256"]),
+                            )
+                        elif row["source"] == "xml_blobs":
+                            vector.execute(
+                                "DELETE FROM cfr_xml_blobs WHERE title_number = ? "
+                                "AND unit_path = ? AND xml_sha256 = ?",
+                                (row["title_number"], row["unit_path"], row["xml_sha256"]),
                             )
                         else:
                             vector.execute(
@@ -1172,7 +1515,8 @@ def run_uploads() -> dict[str, int]:
         ):
             cursor = vector.execute(
                 "UPDATE cfr_documents SET cosmos_status = 'pending', cosmos_error = NULL, "
-                "xml_blob_name = NULL WHERE active = 1"
+                "updated_at = ? WHERE active = 1",
+                (utc_now(),),
             )
             write_state(vector, "cfr_cosmos_docs_target", cosmos_target)
             write_state(vector, "cfr_cosmos_docs_target_verified", cosmos_target)
@@ -1180,6 +1524,52 @@ def run_uploads() -> dict[str, int]:
             print(
                 f"[cfr-cosmos] Target set to {cosmos_target}; reset local status for "
                 f"{cursor.rowcount:,} CFR document(s). Only selected documents will upsert.",
+                flush=True,
+            )
+        blob_target = config.AZURE_STORAGE_CONTAINER
+        if read_state(vector, "cfr_blob_container_target") != blob_target:
+            cursor = vector.execute(
+                "UPDATE cfr_titles SET blob_status = 'pending', blob_error = NULL "
+                "WHERE xml_sha256 IS NOT NULL"
+            )
+            write_state(vector, "cfr_blob_container_target", blob_target)
+            vector.commit()
+            print(
+                f"[cfr-blob] Target set to container {blob_target}; queued "
+                f"{cursor.rowcount:,} title(s) for blob availability checks.",
+                flush=True,
+            )
+        if (
+            read_state(vector, "cfr_xml_blob_schema_version")
+            != BLOB_ARTIFACT_SCHEMA_VERSION
+            or read_state(vector, "cfr_blob_group_uuid") != config.CFR_GROUP_UUID
+        ):
+            cursor = vector.execute(
+                "UPDATE cfr_titles SET xml_blob_name = NULL, blob_status = 'pending', "
+                "blob_error = NULL WHERE xml_sha256 IS NOT NULL"
+            )
+            vector.execute(
+                "UPDATE cfr_title_blobs SET is_current = 0, updated_at = ? "
+                "WHERE is_current = 1",
+                (utc_now(),),
+            )
+            vector.execute(
+                "UPDATE cfr_documents SET cosmos_status = 'pending', cosmos_error = NULL, "
+                "updated_at = ? WHERE active = 1 AND EXISTS ("
+                "SELECT 1 FROM cfr_chunks c WHERE c.document_key = cfr_documents.document_key "
+                "AND c.is_current = 1 AND c.is_selected = 1)",
+                (utc_now(),),
+            )
+            write_state(
+                vector,
+                "cfr_xml_blob_schema_version",
+                BLOB_ARTIFACT_SCHEMA_VERSION,
+            )
+            write_state(vector, "cfr_blob_group_uuid", config.CFR_GROUP_UUID)
+            vector.commit()
+            print(
+                "[cfr-blob] Switched to Part-level XML blobs; queued "
+                f"{cursor.rowcount:,} title(s) for fragment generation.",
                 flush=True,
             )
         if (
@@ -1221,7 +1611,7 @@ def run_uploads() -> dict[str, int]:
                 QDRANT_PAYLOAD_SCHEMA_VERSION,
             )
             vector.commit()
-        b_ok, b_fail = _write_blob_files(vector)
+        b_ok, b_fail = _write_blob_files(source, vector)
         totals["blob_uploaded"], totals["blob_failed"] = b_ok, b_fail
         group_upload_ok = True
         try:

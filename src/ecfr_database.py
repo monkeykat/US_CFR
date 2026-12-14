@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 import xml.etree.ElementTree as ET
 from collections import defaultdict
+from datetime import datetime, timezone
 from html.entities import html5 as HTML_ENTITIES
 from pathlib import Path
 
@@ -157,6 +158,26 @@ CREATE TABLE sync_changes (
         CHECK (upload_status IN ('pending', 'uploaded'))
 );
 CREATE INDEX sync_changes_pending ON sync_changes(upload_status, change_tag);
+CREATE TABLE change_log (
+    change_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    snapshot_date TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    change_tag TEXT NOT NULL CHECK (change_tag IN ('NEW', 'CHANGED', 'REMOVE')),
+    document_key TEXT NOT NULL,
+    title_number INTEGER NOT NULL,
+    document_type TEXT NOT NULL,
+    identifier TEXT,
+    from_snapshot_date TEXT,
+    changed_fields_json TEXT NOT NULL,
+    old_label TEXT,
+    new_label TEXT,
+    old_path_json TEXT,
+    new_path_json TEXT,
+    old_body_sha256 TEXT,
+    new_body_sha256 TEXT
+);
+CREATE INDEX change_log_by_snapshot ON change_log(snapshot_date, change_id);
+CREATE INDEX change_log_by_document ON change_log(document_key, change_id);
 CREATE VIEW pending_changes AS
     SELECT c.change_tag, c.document_key, c.title_number, c.document_type,
            c.identifier, c.path_json AS old_path_json, c.old_state_json,
@@ -841,6 +862,111 @@ def _table_exists(connection, table_name):
     ).fetchone() is not None
 
 
+def _ensure_change_log(connection):
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS change_log (
+            change_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            snapshot_date TEXT NOT NULL,
+            recorded_at TEXT NOT NULL,
+            change_tag TEXT NOT NULL CHECK (change_tag IN ('NEW', 'CHANGED', 'REMOVE')),
+            document_key TEXT NOT NULL,
+            title_number INTEGER NOT NULL,
+            document_type TEXT NOT NULL,
+            identifier TEXT,
+            from_snapshot_date TEXT,
+            changed_fields_json TEXT NOT NULL,
+            old_label TEXT,
+            new_label TEXT,
+            old_path_json TEXT,
+            new_path_json TEXT,
+            old_body_sha256 TEXT,
+            new_body_sha256 TEXT
+        )"""
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS change_log_by_snapshot "
+        "ON change_log(snapshot_date, change_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS change_log_by_document "
+        "ON change_log(document_key, change_id)"
+    )
+
+
+def _copy_change_log(old_connection, connection):
+    if not _table_exists(old_connection, "change_log"):
+        return
+    columns = (
+        "change_id, snapshot_date, recorded_at, change_tag, document_key, "
+        "title_number, document_type, identifier, from_snapshot_date, "
+        "changed_fields_json, old_label, new_label, old_path_json, new_path_json, "
+        "old_body_sha256, new_body_sha256"
+    )
+    connection.executemany(
+        f"INSERT INTO change_log ({columns}) VALUES ({', '.join('?' for _ in range(16))})",
+        old_connection.execute(f"SELECT {columns} FROM change_log ORDER BY change_id"),
+    )
+
+
+def _state_body_hash(state):
+    if state is None:
+        return None
+    return hashlib.sha256((state.get("body") or "").encode("utf-8")).hexdigest()
+
+
+def _record_change_log(connection, snapshot_date, from_snapshot_date,
+                       document_key, old_state, new_state):
+    if old_state == new_state or from_snapshot_date is None:
+        return False
+    if old_state is None:
+        change_tag = "NEW"
+        changed_fields = ["document"]
+    elif new_state is None:
+        change_tag = "REMOVE"
+        changed_fields = ["document"]
+    else:
+        change_tag = "CHANGED"
+        field_names = {
+            "body": "text",
+            "path": "hierarchy",
+            "raw": "source_metadata",
+        }
+        changed_fields = sorted(
+            field_names.get(field, field)
+            for field in set(old_state) | set(new_state)
+            if old_state.get(field) != new_state.get(field)
+        )
+    representative = new_state or old_state
+    connection.execute(
+        """INSERT INTO change_log
+           (snapshot_date, recorded_at, change_tag, document_key, title_number,
+            document_type, identifier, from_snapshot_date, changed_fields_json,
+            old_label, new_label, old_path_json, new_path_json,
+            old_body_sha256, new_body_sha256)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            snapshot_date,
+            datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            change_tag,
+            document_key,
+            representative["title_number"],
+            representative["type"],
+            representative["identifier"],
+            from_snapshot_date,
+            json.dumps(changed_fields, ensure_ascii=False),
+            old_state.get("label") if old_state else None,
+            new_state.get("label") if new_state else None,
+            json.dumps(old_state["path"], ensure_ascii=False, sort_keys=True)
+            if old_state else None,
+            json.dumps(new_state["path"], ensure_ascii=False, sort_keys=True)
+            if new_state else None,
+            _state_body_hash(old_state),
+            _state_body_hash(new_state),
+        ),
+    )
+    return True
+
+
 def _populate_sync_changes(connection, previous_database, snapshot_date):
     """Compare this build to the prior one and coalesce unacknowledged changes."""
     old_connection = None
@@ -855,6 +981,7 @@ def _populate_sync_changes(connection, previous_database, snapshot_date):
             if _table_exists(old_connection, "metadata"):
                 metadata = dict(old_connection.execute("SELECT key, value FROM metadata"))
                 old_snapshot_date = metadata.get("snapshot_date")
+            _copy_change_log(old_connection, connection)
             if _table_exists(old_connection, "sync_changes"):
                 for row in old_connection.execute(
                     "SELECT document_key, old_state_json, from_snapshot_date "
@@ -914,6 +1041,14 @@ def _populate_sync_changes(connection, previous_database, snapshot_date):
                 baseline_json = _state_json(baseline_state)
                 from_date = old_snapshot_date
 
+            _record_change_log(
+                connection,
+                snapshot_date,
+                old_snapshot_date,
+                key,
+                old_state,
+                new_state,
+            )
             if baseline_state == new_state:
                 continue
 
@@ -1013,6 +1148,14 @@ def _populate_sync_changes_for_title(connection, staged_connection, title_number
             baseline_json = _state_json(baseline_state)
             from_date = previous_snapshot_date
 
+        _record_change_log(
+            connection,
+            snapshot_date,
+            previous_snapshot_date,
+            key,
+            old_state,
+            new_state,
+        )
         if baseline_state == new_state:
             continue
         if baseline_state is None:
@@ -1256,6 +1399,7 @@ def prepare_incremental_support(database_path, downloads_dir):
     connection = sqlite3.connect(database_path)
     try:
         _register_document_identity(connection)
+        _ensure_change_log(connection)
         connection.execute(
             "CREATE TABLE IF NOT EXISTS source_hashes "
             "(source_key TEXT PRIMARY KEY, sha256 TEXT NOT NULL)"

@@ -41,12 +41,15 @@ pipeline uses the existing `GROUP_UUID` and `QDRANT_COLLECTION` settings.
 (default to `document-db` / `document-docs`, separate from the FAA settings). Set
 `CFR_MAX_CHUNKS` to a positive number
 for a limited embedding/Qdrant trial; `0` means unlimited. That limit still
-uploads all XML files and group metadata, while Cosmos source records are
-limited to documents with selected chunks. Runtime credentials are read from
+uploads all split CFR XML blobs and group metadata, while Cosmos source records
+are limited to documents with selected chunks. Runtime credentials are read from
 the project-root `.env` file. Each Title has a distinct group ID used for its
 document-group item, Cosmos source items, and Blob prefix. Title XML blobs are
-stored directly under `{TITLE_GROUP_ID}/title-{number}-{sha256}.xml`, with no
-nested folders; replaced versions are cleaned up after the new upload completes.
+split into Part-level XML fragments stored directly under
+`{TITLE_GROUP_ID}/`, with no nested folders. Each fragment keeps the XML wrappers
+and headings for its Title, Subtitle, Chapter, and other ancestors. Sections or
+appendices without a Part ancestor are stored as their own fragments. Replaced fragments are removed after Cosmos
+items have been updated to reference the new blob names.
 
 The remaining sections below describe the imported FAA pipeline. Its FAA
 metadata is not used by the CFR runner.
