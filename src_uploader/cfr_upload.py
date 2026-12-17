@@ -486,6 +486,10 @@ def _write_blob_files(
 
 
 def _metadata_group(source: sqlite3.Connection, title_number: int) -> dict[str, Any]:
+    title_row = source.execute(
+        "SELECT name FROM titles WHERE number = ?", (title_number,)
+    ).fetchone()
+    title_name = title_row[0] if title_row else None
     hierarchy_documents = []
     for row in source.execute(
         "SELECT d.path_json FROM documents d "
@@ -539,6 +543,11 @@ def _metadata_group(source: sqlite3.Connection, title_number: int) -> dict[str, 
     return {
         "metadata_group": "CFR",
         "metadata_subgroup": f"Title {title_number}",
+        "metadata_fullname": (
+            f"Title {title_number} - {title_name}"
+            if title_name
+            else f"Title {title_number}"
+        ),
         "metadata_general": [
             {
                 "name:": "GENERAL",
