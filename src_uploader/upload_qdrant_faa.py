@@ -22,6 +22,11 @@ from src_uploader.faa_common import (
     update_file_stage,
 )
 from src_uploader.metadata_filters_faa import hierarchical_filter_nodes
+from src_uploader.qdrant_sparse import (
+    create_sparse_encoder,
+    encode_sparse_vectors,
+    ensure_sparse_vector,
+)
 from src_uploader.upload_common_faa import (
     cosmos_document_item_id,
     local_path,
@@ -114,6 +119,8 @@ def _read_vector_file(
     *,
     vector_name: str | None,
     vector_size: int | None,
+    sparse_vector_name: str,
+    sparse_encoder: Any,
     document_type: str,
     cosmos_id: str,
     document_metadata: dict[str, Any],
@@ -135,6 +142,15 @@ def _read_vector_file(
     chunks = data.get("chunks")
     if not isinstance(chunks, list):
         raise ValueError('Vector JSON is missing its "chunks" array')
+    chunk_texts = []
+    for index, chunk in enumerate(chunks, start=1):
+        if not isinstance(chunk, dict):
+            raise ValueError(f"Chunk {index} is not an object")
+        chunk_text = chunk.get("text")
+        if not isinstance(chunk_text, str):
+            raise ValueError(f"Chunk {index} is missing its text")
+        chunk_texts.append(chunk_text)
+    sparse_vectors = encode_sparse_vectors(sparse_encoder, chunk_texts)
     metadata_payload = _document_metadata_payload(
         document_type,
         document_metadata,
@@ -184,11 +200,12 @@ def _read_vector_file(
             payload["specific_filters"] = filters
         payload.update(metadata_payload)
         payload = _omit_empty_sub(payload)
-        point_vector: list[float] | dict[str, list[float]] = [
-            float(value) for value in vector
-        ]
-        if vector_name:
-            point_vector = {vector_name: point_vector}
+        point_vector: dict[str, Any] = {
+            vector_name or "": [float(value) for value in vector]
+        }
+        sparse_vector = sparse_vectors[len(points)]
+        if sparse_vector is not None:
+            point_vector[sparse_vector_name] = sparse_vector
         points.append(
             models.PointStruct(
                 id=_point_id(document_uuid, number),
@@ -286,6 +303,14 @@ def run_qdrant_upload(force: bool = False) -> tuple[int, int]:
     if not client.collection_exists(collection):
         raise RuntimeError(f"Qdrant collection '{collection}' does not exist")
     vector_name, vector_size = _collection_vector_target(client, collection)
+    sparse_vector_name = (
+        os.environ.get("QDRANT_SPARSE_VECTOR_NAME", "").strip() or "text-sparse"
+    )
+    sparse_model_name = (
+        os.environ.get("QDRANT_SPARSE_MODEL", "Qdrant/bm25").strip() or "Qdrant/bm25"
+    )
+    ensure_sparse_vector(client, collection, sparse_vector_name)
+    sparse_encoder = create_sparse_encoder(sparse_model_name)
     if vector_name:
         print(f"[qdrant] Using collection vector '{vector_name}' ({vector_size} dimensions)", flush=True)
     else:
@@ -294,6 +319,37 @@ def run_qdrant_upload(force: bool = False) -> tuple[int, int]:
     connection = connect_db()
     succeeded = failed = 0
     try:
+        qdrant_vector_state = json.dumps(
+            {
+                "version": "1",
+                "dense_name": vector_name or "collection-default",
+                "sparse_name": sparse_vector_name,
+                "sparse_model": sparse_model_name,
+            },
+            sort_keys=True,
+        )
+        previous_vector_state = connection.execute(
+            "SELECT value FROM pipeline_state WHERE key = 'qdrant_vector_schema'"
+        ).fetchone()
+        if (
+            previous_vector_state is None
+            or previous_vector_state["value"] != qdrant_vector_state
+        ):
+            cursor = connection.execute(
+                "UPDATE files SET qdrant_status = 'pending', qdrant_error = NULL "
+                "WHERE embed_status = 'succeeded'"
+            )
+            connection.execute(
+                "INSERT OR REPLACE INTO pipeline_state(key, value) "
+                "VALUES ('qdrant_vector_schema', ?)",
+                (qdrant_vector_state,),
+            )
+            connection.commit()
+            print(
+                "[qdrant] Sparse vector configuration changed; queued "
+                f"{cursor.rowcount:,} file(s) for vector refresh.",
+                flush=True,
+            )
         all_rows = connection.execute(
             "SELECT * FROM files WHERE setup_status = 'succeeded' "
             "AND extract_status = 'succeeded' AND embed_status = 'succeeded' "
@@ -326,6 +382,8 @@ def run_qdrant_upload(force: bool = False) -> tuple[int, int]:
                     vector_path,
                     vector_name=vector_name,
                     vector_size=vector_size,
+                    sparse_vector_name=sparse_vector_name,
+                    sparse_encoder=sparse_encoder,
                     document_type=row["document_type"],
                     cosmos_id=cosmos_document_item_id(group_uuid, row["source_path"]),
                     document_metadata=document_metadata,

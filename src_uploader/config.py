@@ -48,7 +48,17 @@ CHUNKER_VERSION = "cfr-paragraph-aware-v1"
 QDRANT_URL = os.environ.get("QDRANT_URL", "").strip()
 QDRANT_API_KEY = os.environ.get("QDRANT_API_KEY", "").strip() or None
 CFR_QDRANT_COLLECTION = os.environ.get("QDRANT_COLLECTION", "").strip()
-CFR_QDRANT_VECTOR_NAME = os.environ.get("CFR_QDRANT_VECTOR_NAME", "").strip() or None
+CFR_QDRANT_VECTOR_NAME = os.environ.get("CFR_QDRANT_VECTOR_NAME", "").strip() or "CFR-dense"
+QDRANT_SPARSE_VECTOR_NAME = (
+    os.environ.get("QDRANT_SPARSE_VECTOR_NAME", "").strip() or "CFR-sparse"
+)
+CFR_QDRANT_SPARSE_VECTOR_NAME = (
+    os.environ.get("CFR_QDRANT_SPARSE_VECTOR_NAME", "").strip()
+    or QDRANT_SPARSE_VECTOR_NAME
+)
+QDRANT_SPARSE_MODEL = (
+    os.environ.get("QDRANT_SPARSE_MODEL", "Qdrant/bm25").strip() or "Qdrant/bm25"
+)
 QDRANT_TIMEOUT = float(os.environ.get("QDRANT_TIMEOUT", "").strip() or "120")
 QDRANT_BATCH_SIZE = int(os.environ.get("QDRANT_BATCH_SIZE", "64"))
 

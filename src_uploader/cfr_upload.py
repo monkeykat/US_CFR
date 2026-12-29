@@ -1,4 +1,4 @@
-"""Upload CFR XML source, Cosmos metadata, and dense chunk vectors."""
+"""Upload CFR XML source, Cosmos metadata, and dense plus sparse vectors."""
 
 from __future__ import annotations
 
@@ -18,6 +18,11 @@ from typing import Any
 import xml.etree.ElementTree as ET
 
 from . import config
+from .qdrant_sparse import (
+    create_sparse_encoder,
+    encode_sparse_vectors,
+    ensure_sparse_vector,
+)
 from .cfr_common import (
     apply_partition_key_defaults,
     cfr_title_group_id,
@@ -38,6 +43,7 @@ QDRANT_PAYLOAD_SCHEMA_VERSION = "6"
 # records are upserted into their title-specific group partitions.
 COSMOS_DOCUMENT_SCHEMA_VERSION = "7"
 BLOB_ARTIFACT_SCHEMA_VERSION = "2"
+QDRANT_VECTOR_SCHEMA_VERSION = "1"
 
 
 def _hierarchy_filter_definition(
@@ -258,6 +264,7 @@ def _write_blob_files(
 ) -> tuple[int, int]:
     from azure.storage.blob import ContentSettings
 
+    print("[cfr-blob] Connecting to Blob Storage", flush=True)
     service, container = _azure_clients()
     succeeded = failed = 0
     try:
@@ -617,6 +624,7 @@ def _retire_legacy_cfr_group() -> None:
 
 
 def _upload_group_metadata(source: sqlite3.Connection) -> None:
+    print("[cfr-cosmos] Connecting to Title group container", flush=True)
     client, container, partition_paths = _cosmos_clients(
         config.COSMOS_GROUPS_CONTAINER, "group"
     )
@@ -1100,9 +1108,22 @@ def _upsert_pending_qdrant(vector: sqlite3.Connection) -> tuple[int, int]:
 
     if config.QDRANT_BATCH_SIZE < 1:
         raise ValueError("QDRANT_BATCH_SIZE must be positive")
+    print("[cfr-qdrant] Connecting to Qdrant collection", flush=True)
     client, collection, vector_name, vector_size = _qdrant_client_and_target()
     succeeded = failed = 0
     try:
+        print(
+            f"[cfr-qdrant] Configuring sparse vector '{config.CFR_QDRANT_SPARSE_VECTOR_NAME}'",
+            flush=True,
+        )
+        ensure_sparse_vector(client, collection, config.CFR_QDRANT_SPARSE_VECTOR_NAME)
+        print(
+            f"[cfr-qdrant] Loading sparse model '{config.QDRANT_SPARSE_MODEL}' "
+            "(first use may download it)",
+            flush=True,
+        )
+        sparse_encoder = create_sparse_encoder(config.QDRANT_SPARSE_MODEL)
+        print("[cfr-qdrant] Sparse model ready", flush=True)
         _ensure_qdrant_indexes(client, collection)
         cursor = vector.execute(
             "SELECT d.*, c.chunk_id, c.chunk_number, c.text, c.vector, "
@@ -1120,15 +1141,19 @@ def _upsert_pending_qdrant(vector: sqlite3.Connection) -> tuple[int, int]:
                 break
             points = []
             try:
+                sparse_vectors = encode_sparse_vectors(
+                    sparse_encoder, [row["text"] for row in rows]
+                )
                 for row in rows:
                     if row["vector"] is None:
                         raise ValueError(f"No vector saved for chunk {row['chunk_id']}")
                     vector_values = _decode_vector(
                         row["vector"], int(vector_size or config.EMBEDDING_DIMENSIONS)
                     )
-                    point_vector: Any = vector_values
-                    if vector_name:
-                        point_vector = {vector_name: vector_values}
+                    point_vector: Any = {vector_name or "": vector_values}
+                    sparse_vector = sparse_vectors[len(points)]
+                    if sparse_vector is not None:
+                        point_vector[config.CFR_QDRANT_SPARSE_VECTOR_NAME] = sparse_vector
                     points.append(
                         models.PointStruct(
                             id=row["qdrant_point_id"],
@@ -1494,6 +1519,7 @@ def _acknowledge_complete_titles(source: sqlite3.Connection, vector: sqlite3.Con
 
 
 def run_uploads() -> dict[str, int]:
+    print("[cfr-upload] Opening local source and vector databases", flush=True)
     _require(config.CFR_GROUP_UUID, "GROUP_UUID")
     source = open_source_database()
     vector = open_vector_database()
@@ -1515,6 +1541,7 @@ def run_uploads() -> dict[str, int]:
         "changes_acknowledged": 0,
     }
     try:
+        print("[cfr-upload] Preparing Blob, Cosmos, and Qdrant upload state", flush=True)
         cosmos_target = (
             f"{config.CFR_COSMOS_DATABASE}/{config.CFR_COSMOS_DOCS_CONTAINER}"
         )
@@ -1620,10 +1647,36 @@ def run_uploads() -> dict[str, int]:
                 QDRANT_PAYLOAD_SCHEMA_VERSION,
             )
             vector.commit()
+        qdrant_vector_state = json.dumps(
+            {
+                "version": QDRANT_VECTOR_SCHEMA_VERSION,
+                "dense_name": config.CFR_QDRANT_VECTOR_NAME or "collection-default",
+                "sparse_name": config.CFR_QDRANT_SPARSE_VECTOR_NAME,
+                "sparse_model": config.QDRANT_SPARSE_MODEL,
+            },
+            sort_keys=True,
+        )
+        if read_state(vector, "cfr_qdrant_vector_schema") != qdrant_vector_state:
+            cursor = vector.execute(
+                "UPDATE cfr_documents SET qdrant_status = 'pending' WHERE active = 1 "
+                "AND EXISTS (SELECT 1 FROM cfr_chunks c "
+                "WHERE c.document_key = cfr_documents.document_key "
+                "AND c.is_current = 1 AND c.is_selected = 1 "
+                "AND c.embedding_status = 'succeeded')"
+            )
+            write_state(vector, "cfr_qdrant_vector_schema", qdrant_vector_state)
+            vector.commit()
+            print(
+                "[cfr-qdrant] Sparse vector configuration changed; queued "
+                f"{cursor.rowcount:,} document(s) for vector refresh.",
+                flush=True,
+            )
+        print("[cfr-blob] Checking and uploading CFR XML fragments", flush=True)
         b_ok, b_fail = _write_blob_files(source, vector)
         totals["blob_uploaded"], totals["blob_failed"] = b_ok, b_fail
         group_upload_ok = True
         try:
+            print("[cfr-cosmos] Updating CFR Title group metadata", flush=True)
             _upload_group_metadata(source)
         except Exception as exc:
             group_upload_ok = False
@@ -1673,6 +1726,7 @@ def run_uploads() -> dict[str, int]:
                 "Title group records failed.",
                 flush=True,
             )
+        print("[cfr-qdrant] Uploading dense and sparse chunk vectors", flush=True)
         q_ok, q_fail = _upsert_pending_qdrant(vector)
         totals["qdrant_upserted"], totals["qdrant_failed"] = q_ok, q_fail
         qd_ok, qd_fail = _delete_qdrant_points(vector)

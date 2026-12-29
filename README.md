@@ -153,21 +153,26 @@ blobs along with chunk text, source locations, hashes, and retryable stage
 statuses. The CFR source database stays separate.
 
 The CFR pipeline uses the existing `GROUP_UUID` and `QDRANT_COLLECTION`
-settings in the project-root `.env`. `CFR_QDRANT_VECTOR_NAME` is needed when
-the target Qdrant collection has multiple named dense vectors. The Qdrant
-service URL/API key and Cosmos/Blob credentials use the existing service
-variables.
+settings in the project-root `.env`. `CFR_QDRANT_VECTOR_NAME` selects the dense
+vector when the target collection has multiple named dense vectors.
+`CFR_QDRANT_SPARSE_VECTOR_NAME` sets the sparse BM25 vector name and defaults to
+`QDRANT_SPARSE_VECTOR_NAME` (`text-sparse` by default). `QDRANT_SPARSE_MODEL`
+defaults to `Qdrant/bm25`. The uploader adds that named sparse vector to the
+existing collection with Qdrant's IDF modifier, then stores it beside each
+chunk's dense vector. A vector configuration change queues existing chunks for
+upload again without regenerating their dense embeddings.
 
 The pipeline embeds nonempty `section` and `appendix` text. Each chunk's
 embedding input includes its title, structural headings, citation, and agency
 names followed by the chunk text. Structural rows with no text are not embedded
-on their own. Qdrant stores the chunk text and fields useful for search and
-filtering: `metadata_group` (`CFR`), title number, document type, section or
-appendix value, subtitle/chapter/subchapter/part/subpart, and the Cosmos item ID.
-It does not store the redundant `identifier` field or paragraph XML paths. The
-uploader creates a keyword payload index for `metadata_group` along with the
-other filter indexes. The section hierarchy and Blob reference are in Cosmos
-rather than repeated in every Qdrant payload.
+on their own. Qdrant stores both the dense embedding and a sparse BM25 vector
+computed from the chunk text, along with the chunk text and fields useful for
+search and filtering: `metadata_group` (`CFR`), title number, document type,
+section or appendix value, subtitle/chapter/subchapter/part/subpart, and the
+Cosmos item ID. It does not store the redundant `identifier` field or paragraph
+XML paths. The uploader creates a keyword payload index for `metadata_group`
+along with the other filter indexes. The section hierarchy and Blob reference
+are in Cosmos rather than repeated in every Qdrant payload.
 
 Set `CFR_MAX_CHUNKS` in `.env` to cap a trial run; `0` (the default) means no
 cap. For example, `CFR_MAX_CHUNKS=100` embeds and uploads at most the first 100

@@ -54,6 +54,7 @@ def main() -> int:
         print("\n[cfr] Vectorizing new and changed sections/appendices", flush=True)
         _, _, embedding_failures = run_vectorization()
         print("\n[cfr] Uploading XML, Cosmos metadata, and Qdrant vectors", flush=True)
+        print("[cfr] Entering CFR upload stage", flush=True)
         results = run_uploads()
     except Exception as exc:
         print(f"[cfr] Pipeline failed: {exc}", file=sys.stderr, flush=True)

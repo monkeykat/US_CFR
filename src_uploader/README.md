@@ -19,6 +19,13 @@ Run download, incremental SQLite update, vectorization, and uploads:
 python3 -m src_uploader.start_cfr
 ```
 
+CFR Qdrant points include both dense embeddings and sparse BM25 vectors. The
+sparse vector uses `CFR_QDRANT_SPARSE_VECTOR_NAME` (defaulting to
+`QDRANT_SPARSE_VECTOR_NAME`, then `text-sparse`) and `QDRANT_SPARSE_MODEL`
+(`Qdrant/bm25` by default). The uploader configures the named sparse vector
+with Qdrant's IDF modifier and re-uploads existing points when those vector
+settings change.
+
 If the downloader already ran, resume from the current local database:
 
 ```bash
@@ -212,9 +219,15 @@ stored as sibling fields in each vector JSON.
   the old Cosmos document items and rerun this stage with `--force` to recreate
   one item per uploaded file.
 - **Qdrant:** Uploads one point per chunk to the configured existing
-  `QDRANT_COLLECTION`. A collection with one named dense vector is detected and
-  used automatically; set `QDRANT_VECTOR_NAME` if it has multiple named dense
-  vectors. Point IDs are deterministic so retries update the same points.
+  `QDRANT_COLLECTION`. Each point contains its existing dense vector and a
+  sparse BM25 vector generated from chunk text by FastEmbed's `Qdrant/bm25`
+  model. Set `QDRANT_VECTOR_NAME` if the collection has multiple named dense
+  vectors. `QDRANT_SPARSE_VECTOR_NAME` names the sparse vector and defaults to
+  `text-sparse`; `QDRANT_SPARSE_MODEL` selects the sparse model and defaults to
+  `Qdrant/bm25`. The uploader adds the sparse vector definition to the existing
+  collection with the IDF modifier and refreshes prior points when its vector
+  settings change. Point IDs are deterministic so retries update the same
+  points.
   Payloads contain the document UUID, its `cosmos_id` reference, chunk number,
   page range, chunk `text`, and the existing `specific_filters` array. They
   also contain `document_type`, `metadata_group`, and a `metadata_general`

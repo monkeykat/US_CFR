@@ -92,6 +92,10 @@ def connect_db() -> sqlite3.Connection:
             error TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS pipeline_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
         """
     )
     existing_columns = {row[1] for row in connection.execute("PRAGMA table_info(files)")}
