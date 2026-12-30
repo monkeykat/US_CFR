@@ -1130,7 +1130,8 @@ def _upsert_pending_qdrant(vector: sqlite3.Connection) -> tuple[int, int]:
             "c.vector_dimensions, c.qdrant_point_id FROM cfr_documents d "
             "JOIN cfr_chunks c ON c.document_key = d.document_key "
             "WHERE d.active = 1 AND d.embed_status = 'succeeded' "
-            "AND d.cosmos_status = 'succeeded' AND d.qdrant_status <> 'succeeded' "
+            "AND d.cosmos_status = 'succeeded' "
+            "AND (d.qdrant_status <> 'succeeded' OR c.qdrant_status <> 'succeeded') "
             "AND c.is_current = 1 AND c.embedding_status = 'succeeded' "
             "AND c.is_selected = 1 "
             "ORDER BY d.title_number, d.document_key, c.chunk_number"
@@ -1519,10 +1520,26 @@ def _acknowledge_complete_titles(source: sqlite3.Connection, vector: sqlite3.Con
 
 
 def run_uploads() -> dict[str, int]:
-    print("[cfr-upload] Opening local source and vector databases", flush=True)
-    _require(config.CFR_GROUP_UUID, "GROUP_UUID")
-    source = open_source_database()
-    vector = open_vector_database()
+    from threading import Event, Thread
+
+    started_at = time.monotonic()
+    stop_heartbeat = Event()
+    heartbeat_state = {"stage": "opening local source and vector databases"}
+
+    def report_heartbeat() -> None:
+        while not stop_heartbeat.wait(15):
+            elapsed = int(time.monotonic() - started_at)
+            minutes, seconds = divmod(elapsed, 60)
+            print(
+                f"[cfr-upload] Heartbeat: still running in "
+                f"{heartbeat_state['stage']} ({minutes}m{seconds:02d}s elapsed)",
+                flush=True,
+            )
+
+    heartbeat_thread = Thread(target=report_heartbeat, daemon=True)
+    heartbeat_thread.start()
+    source = None
+    vector = None
     totals = {
         "blob_uploaded": 0,
         "blob_failed": 0,
@@ -1541,6 +1558,11 @@ def run_uploads() -> dict[str, int]:
         "changes_acknowledged": 0,
     }
     try:
+        print("[cfr-upload] Opening local source and vector databases", flush=True)
+        _require(config.CFR_GROUP_UUID, "GROUP_UUID")
+        source = open_source_database()
+        vector = open_vector_database()
+        heartbeat_state["stage"] = "checking upload state in SQLite"
         print("[cfr-upload] Preparing Blob, Cosmos, and Qdrant upload state", flush=True)
         cosmos_target = (
             f"{config.CFR_COSMOS_DATABASE}/{config.CFR_COSMOS_DOCS_CONTAINER}"
@@ -1657,25 +1679,29 @@ def run_uploads() -> dict[str, int]:
             sort_keys=True,
         )
         if read_state(vector, "cfr_qdrant_vector_schema") != qdrant_vector_state:
+            print(
+                "[cfr-qdrant] Queuing selected chunks for sparse-vector refresh",
+                flush=True,
+            )
             cursor = vector.execute(
-                "UPDATE cfr_documents SET qdrant_status = 'pending' WHERE active = 1 "
-                "AND EXISTS (SELECT 1 FROM cfr_chunks c "
-                "WHERE c.document_key = cfr_documents.document_key "
-                "AND c.is_current = 1 AND c.is_selected = 1 "
-                "AND c.embedding_status = 'succeeded')"
+                "UPDATE cfr_chunks SET qdrant_status = 'pending', qdrant_error = NULL "
+                "WHERE is_current = 1 AND is_selected = 1 "
+                "AND embedding_status = 'succeeded'"
             )
             write_state(vector, "cfr_qdrant_vector_schema", qdrant_vector_state)
             vector.commit()
             print(
                 "[cfr-qdrant] Sparse vector configuration changed; queued "
-                f"{cursor.rowcount:,} document(s) for vector refresh.",
+                f"{cursor.rowcount:,} chunk(s) for vector refresh.",
                 flush=True,
             )
+        heartbeat_state["stage"] = "checking and uploading CFR XML fragments"
         print("[cfr-blob] Checking and uploading CFR XML fragments", flush=True)
         b_ok, b_fail = _write_blob_files(source, vector)
         totals["blob_uploaded"], totals["blob_failed"] = b_ok, b_fail
         group_upload_ok = True
         try:
+            heartbeat_state["stage"] = "updating CFR Title group metadata in Cosmos"
             print("[cfr-cosmos] Updating CFR Title group metadata", flush=True)
             _upload_group_metadata(source)
         except Exception as exc:
@@ -1685,6 +1711,7 @@ def run_uploads() -> dict[str, int]:
             print(f"[cfr-cosmos] Group metadata failed: {exc}", file=sys.stderr)
 
         if group_upload_ok:
+            heartbeat_state["stage"] = "upserting CFR source records to Cosmos"
             c_ok, c_fail = _upsert_pending_cosmos_documents(source, vector)
             totals["cosmos_upserted"] += c_ok
             totals["cosmos_failed"] += c_fail
@@ -1726,6 +1753,7 @@ def run_uploads() -> dict[str, int]:
                 "Title group records failed.",
                 flush=True,
             )
+        heartbeat_state["stage"] = "uploading dense and sparse vectors to Qdrant"
         print("[cfr-qdrant] Uploading dense and sparse chunk vectors", flush=True)
         q_ok, q_fail = _upsert_pending_qdrant(vector)
         totals["qdrant_upserted"], totals["qdrant_failed"] = q_ok, q_fail
@@ -1738,8 +1766,12 @@ def run_uploads() -> dict[str, int]:
         if group_upload_ok:
             totals["changes_acknowledged"] = _acknowledge_complete_titles(source, vector)
     finally:
-        source.close()
-        vector.close()
+        stop_heartbeat.set()
+        heartbeat_thread.join(timeout=1)
+        if source is not None:
+            source.close()
+        if vector is not None:
+            vector.close()
     print("[cfr-upload] " + "; ".join(f"{key}={value:,}" for key, value in totals.items()))
     return totals
 
